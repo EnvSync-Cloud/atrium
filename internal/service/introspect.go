@@ -30,6 +30,7 @@ type Introspection struct {
 	Aud       string          `json:"aud,omitempty"`
 	JTI       string          `json:"jti,omitempty"`
 	OrgID     string          `json:"org_id,omitempty"`
+	OrgRole   string          `json:"org_role,omitempty"`
 	Act       json.RawMessage `json:"act,omitempty"`
 }
 
@@ -144,7 +145,7 @@ func flatten(access *models.AccessToken, refresh *models.RefreshToken) (clientID
 		if tokenType == "" {
 			tokenType = "Bearer"
 		}
-		return access.ClientID, access.Resource, access.UserID, access.Scopes, tokenType, access.ExpiresAt, access.IssuedAt, access.JTI, access.OrgID, access.Act, access.Revoked
+		return access.ClientID, access.Resource, access.UserID, PublicScopes(access.Scopes), tokenType, access.ExpiresAt, access.IssuedAt, access.JTI, access.OrgID, access.Act, access.Revoked
 	}
-	return refresh.ClientID, refresh.Resource, refresh.UserID, refresh.Scopes, "refresh_token", refresh.ExpiresAt, refresh.IssuedAt, refresh.JTI, refresh.OrgID, refresh.Act, refresh.Revoked
+	return refresh.ClientID, refresh.Resource, refresh.UserID, PublicScopes(refresh.Scopes), "refresh_token", refresh.ExpiresAt, refresh.IssuedAt, refresh.JTI, refresh.OrgID, refresh.Act, refresh.Revoked
 }

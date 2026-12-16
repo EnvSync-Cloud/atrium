@@ -14,14 +14,14 @@
         <h1>{{if .ClientName}}{{.ClientName}}{{else}}Approve a device{{end}}</h1>
         <p class="who">This device is asking to sign in.</p>
         {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
-        {{if .Scopes}}
-        <ul class="grant">
-            {{range .Scopes}}<li><span class="grant-label">{{scopeLabel .}}</span><span class="grant-id">{{.}}</span></li>{{end}}
-        </ul>
-        {{end}}
         <form method="POST" action="/device">
             {{template "csrf_field" .}}
             <input type="hidden" name="user_code" value="{{.UserCode}}">
+            {{if .Scopes}}
+            <ul class="grant">
+                {{range .Scopes}}<li>{{if .Optional}}<label class="grant-choice"><input type="checkbox" name="optional_scope" value="{{.Name}}"><span><span class="grant-label">{{.Label}}</span>{{if .Description}}<span class="grant-desc">{{.Description}}</span>{{end}}</span></label>{{else}}<span class="grant-label">{{.Label}}</span><span class="grant-note">Required</span>{{end}}<span class="grant-id">{{.Name}}</span></li>{{end}}
+            </ul>
+            {{end}}
             <div class="buttons">
                 <button class="btn-deny" type="submit" name="action" value="deny">Deny</button>
                 <button class="btn-approve" type="submit" name="action" value="approve">Approve</button>

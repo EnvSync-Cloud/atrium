@@ -35,8 +35,22 @@ func (h *Handler) HandleDeviceAuthorization(w http.ResponseWriter, r *http.Reque
 		})
 		return
 	}
+	if credentialsInURI(r) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":             "invalid_request",
+			"error_description": "Client credentials must not be in the request URI",
+		})
+		return
+	}
 
-	clientID, clientSecret := presentedClient(r)
+	clientID, clientSecret, authErr := h.credentials(r)
+	if authErr != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{
+			"error":             "invalid_client",
+			"error_description": "Invalid client credentials",
+		})
+		return
+	}
 
 	if clientID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
@@ -78,7 +92,7 @@ func (h *Handler) HandleDeviceAuthorization(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	scopes, err := service.AllowedScopes(r.Form.Get("scope"), client.Scopes)
+	scopes, err := service.AllowedScopes(r.Form.Get("scope"), h.allowList(client))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error":             "invalid_scope",
@@ -177,7 +191,11 @@ func (h *Handler) HandleDeviceToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientID, clientSecret := presentedClient(r)
+	clientID, clientSecret, authErr := h.credentials(r)
+	if authErr != nil {
+		writeTokenError(w, http.StatusUnauthorized, "invalid_client", "Invalid client credentials")
+		return
+	}
 
 	dc, err := h.deviceRepo.GetByDeviceCode(deviceCode)
 	if err != nil {
@@ -231,7 +249,14 @@ func (h *Handler) HandleDeviceToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	accessToken, err := h.issueAccessToken(r.Context(), dc.ClientID, userID, strings.Join(dc.Scopes, " "), tokenType)
+	scopes, err := h.narrowScopes(userID, "", dc.ClientID, dc.Scopes)
+	if err != nil {
+		writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to resolve scopes")
+		return
+	}
+	dc.Scopes = scopes
+
+	accessToken, err := h.issueAccessToken(r.Context(), dc.ClientID, userID, strings.Join(dc.Scopes, " "), tokenType, dpopJKT)
 	if err != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to generate access token")
 		return
@@ -262,6 +287,7 @@ func (h *Handler) HandleDeviceToken(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:   time.Now().Add(h.cfg.Security.RefreshTokenLifetime),
 	}
 
+	h.stampCert(r, accessTok)
 	if err := h.tokenRepo.SaveAccessToken(accessTok); err != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to save access token")
 		return
@@ -273,7 +299,7 @@ func (h *Handler) HandleDeviceToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if containsScope(dc.Scopes, "openid") && h.oidcHandler != nil {
-		idToken, err := h.oidcHandler.CreateIDToken(r.Context(), dc.ClientID, userID, "", dc.Scopes, oidc.IDTokenExtra{SID: dc.SessionID, AuthTime: dc.AuthTime})
+		idToken, err := h.oidcHandler.CreateIDToken(r.Context(), dc.ClientID, userID, "", service.PublicScopes(dc.Scopes), oidc.IDTokenExtra{SID: dc.SessionID, AuthTime: dc.AuthTime})
 		if err != nil {
 			writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to create ID token")
 			return
@@ -302,7 +328,7 @@ func (h *Handler) HandleDeviceVerification(w http.ResponseWriter, r *http.Reques
 		userCode = r.URL.Query().Get("user_code")
 	}
 	session := h.getSession(r)
-	if session == nil || !session.Authenticated || (h.cfg.Security.MFA.Required && !session.MFAVerified) {
+	if session == nil || !session.Authenticated || session.PasswordPending || (h.cfg.Security.MFA.Required && !session.MFAVerified) {
 		next := "/device"
 		if userCode != "" {
 			next = "/device?user_code=" + url.QueryEscape(userCode)
@@ -320,21 +346,21 @@ func (h *Handler) HandleDeviceVerification(w http.ResponseWriter, r *http.Reques
 		if r.Method == http.MethodPost {
 			msg = "Enter the code shown on your device."
 		}
-		h.renderDevice(w, r, "", msg, "", nil)
+		h.renderDevice(w, r, "", msg, "", "", nil)
 		return
 	}
 	dc, err := h.deviceRepo.GetByUserCode(userCode)
 	if err != nil || time.Now().After(dc.ExpiresAt) || dc.Status == "expired" {
-		h.renderDevice(w, r, userCode, "That code is invalid or has expired.", "", nil)
+		h.renderDevice(w, r, userCode, "That code is invalid or has expired.", "", "", nil)
 		return
 	}
 	client, err := h.clientRepo.GetByID(dc.ClientID)
 	if err != nil {
-		h.renderDevice(w, r, userCode, "The application for this code is no longer registered.", "", nil)
+		h.renderDevice(w, r, userCode, "The application for this code is no longer registered.", "", "", nil)
 		return
 	}
 	if r.Method == http.MethodGet || r.Form.Get("action") == "" {
-		h.renderDevice(w, r, userCode, "", client.Name, dc.Scopes)
+		h.renderDevice(w, r, userCode, "", client.Name, dc.ClientID, dc.Scopes)
 		return
 	}
 	if r.Form.Get("action") == "deny" {
@@ -343,8 +369,18 @@ func (h *Handler) HandleDeviceVerification(w http.ResponseWriter, r *http.Reques
 		h.renderDeviceDone(w, false)
 		return
 	}
+	requested := append([]string{}, dc.Scopes...)
+	granted, mark := h.ChooseScopes(dc.ClientID, requested, r.PostForm["optional_scope"])
+	stored := granted
+	if mark {
+		stored = service.WithScopeConsent(append([]string{}, granted...))
+	}
+	if err := h.deviceRepo.SetScopes(dc.DeviceCode, stored); err != nil {
+		h.renderDevice(w, r, userCode, "Could not approve the device.", client.Name, dc.ClientID, requested)
+		return
+	}
 	if err := h.deviceRepo.Approve(dc.DeviceCode, session.UserID, session.ID, session.AuthTime); err != nil {
-		h.renderDevice(w, r, userCode, "Could not approve the device.", client.Name, dc.Scopes)
+		h.renderDevice(w, r, userCode, "Could not approve the device.", client.Name, dc.ClientID, requested)
 		return
 	}
 	_ = h.q.Approve(dc.DeviceCode, session.UserID)
@@ -354,13 +390,13 @@ func (h *Handler) HandleDeviceVerification(w http.ResponseWriter, r *http.Reques
 	h.renderDeviceDone(w, true)
 }
 
-func (h *Handler) renderDevice(w http.ResponseWriter, r *http.Request, userCode, errMsg, clientName string, scopes []string) {
+func (h *Handler) renderDevice(w http.ResponseWriter, r *http.Request, userCode, errMsg, clientName, clientID string, scopes []string) {
 	defer telemetry.Step("oauth.Handler.renderDevice")()
 	data := map[string]any{
 		"Error":      errMsg,
 		"UserCode":   userCode,
 		"ClientName": clientName,
-		"Scopes":     scopes,
+		"Scopes":     h.PresentScopes(clientID, scopes),
 		"Confirm":    clientName != "",
 		"Done":       false,
 		"Approved":   false,

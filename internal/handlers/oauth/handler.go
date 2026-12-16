@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/bravo68web/atrium/internal/branding"
 	"github.com/bravo68web/atrium/internal/cache"
 	"github.com/bravo68web/atrium/internal/config"
+	"github.com/bravo68web/atrium/internal/dcrpolicy"
 	"github.com/bravo68web/atrium/internal/models"
 	"github.com/bravo68web/atrium/internal/oidc"
 	"github.com/bravo68web/atrium/internal/queue"
@@ -35,6 +37,7 @@ type Handler struct {
 	cibaRepo     *repository.CIBARepository
 	parRepo      *repository.PARRepository
 	consentRepo  *repository.ConsentRepository
+	scopeRepo    *repository.ScopeRepository
 	dpopSvc      *service.DPoPService
 	mtlsSvc      *service.MTLSService
 	jarSvc       *service.JARService
@@ -52,9 +55,11 @@ type Handler struct {
 	cimd         cache.Cache
 	introspect   *service.Introspector
 	orgs         *service.OrgService
+	access       *service.AccessService
 	actorMu      sync.Mutex
 	actorGrants  map[string]time.Time
 	deviceLogin  DeviceLogin
+	dcrLimit     *dcrpolicy.Limiter
 }
 
 // DeviceLogin binds a CIBA sign-in to a registered authenticator.
@@ -75,12 +80,13 @@ type LoginRecorder interface {
 }
 
 type Session struct {
-	ID            string
-	UserID        string
-	Username      string
-	Authenticated bool
-	MFAVerified   bool
-	AuthTime      time.Time
+	ID              string
+	UserID          string
+	Username        string
+	Authenticated   bool
+	MFAVerified     bool
+	PasswordPending bool
+	AuthTime        time.Time
 }
 
 func NewHandler(
@@ -126,6 +132,7 @@ func NewHandler(
 		brandTheme:   branding.Prepare(cfg),
 		cimd:         cache.NewMemory(),
 		introspect:   service.NewIntrospector(tokenRepo, userRepo, cfg),
+		dcrLimit:     registrationLimiter(cfg),
 	}
 }
 
@@ -210,12 +217,13 @@ func (h *Handler) getSession(r *http.Request) *Session {
 		return nil
 	}
 	return &Session{
-		ID:            stored.ID,
-		UserID:        stored.UserID,
-		Username:      stored.Username,
-		Authenticated: true,
-		MFAVerified:   stored.MFAVerified,
-		AuthTime:      stored.AuthTime,
+		ID:              stored.ID,
+		UserID:          stored.UserID,
+		Username:        stored.Username,
+		Authenticated:   !stored.PasswordPending,
+		MFAVerified:     stored.MFAVerified,
+		PasswordPending: stored.PasswordPending,
+		AuthTime:        stored.AuthTime,
 	}
 }
 
@@ -255,6 +263,40 @@ func (h *Handler) SetSessionRequest(w http.ResponseWriter, r *http.Request, user
 	h.writeSessionCookie(w, sess.ID)
 }
 
+// SetPasswordResetSession starts a session that cannot authorize or approve a device.
+func (h *Handler) SetPasswordResetSession(w http.ResponseWriter, r *http.Request, userID, username string) {
+	defer telemetry.Step("oauth.Handler.SetPasswordResetSession")()
+	if h.sessions == nil {
+		return
+	}
+	ua, ip := "", ""
+	if r != nil {
+		ua = r.UserAgent()
+		trusted := []string(nil)
+		if h.cfg != nil {
+			trusted = h.cfg.Security.TrustedProxies
+		}
+		ip = service.ClientIP(r, trusted)
+	}
+	sess, err := h.sessions.StartPasswordReset(userID, username, ua, ip)
+	if err != nil {
+		return
+	}
+	h.writeSessionCookie(w, sess.ID)
+}
+
+func (h *Handler) RevokeRequestSession(r *http.Request) {
+	defer telemetry.Step("oauth.Handler.RevokeRequestSession")()
+	if h == nil || h.sessions == nil || r == nil {
+		return
+	}
+	cookie, err := r.Cookie("session_id")
+	if err != nil {
+		return
+	}
+	_ = h.sessions.Revoke(cookie.Value)
+}
+
 func (h *Handler) MarkSessionMFA(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("oauth.Handler.MarkSessionMFA")()
 	cookie, err := r.Cookie("session_id")
@@ -284,6 +326,15 @@ func (h *Handler) writeSessionCookie(w http.ResponseWriter, sessionID string) {
 
 func (h *Handler) hasConsented(userID, clientID, scope string) bool {
 	defer telemetry.Step("oauth.Handler.hasConsented")()
+	if h.clientRepo != nil {
+		client, err := h.clientRepo.GetByID(clientID)
+		if err == nil && client != nil && client.SkipConsent && !dcrRegistered(client) {
+			return true
+		}
+	}
+	if h.consentRepo == nil {
+		return false
+	}
 	consent, err := h.consentRepo.Get(userID, clientID)
 	if err != nil {
 		return false
@@ -343,6 +394,24 @@ func (h *Handler) SaveConsent(userID, clientID string, scopes []string) error {
 	return h.consentRepo.Save(userID, clientID, scopes)
 }
 
+// rememberScopeConsent copies the consent marker onto a token whose public
+// scopes are the same set the user just accepted. A later request for a
+// different set does not inherit that marker.
+func (h *Handler) rememberScopeConsent(userID, clientID string, scopes []string) []string {
+	defer telemetry.Step("oauth.Handler.rememberScopeConsent")()
+	if h == nil || h.consentRepo == nil || userID == "" || clientID == "" {
+		return scopes
+	}
+	consent, err := h.consentRepo.Get(userID, clientID)
+	if err != nil || consent == nil || !service.HasScope(consent.Scopes, service.ScopeConsentClaim) {
+		return scopes
+	}
+	if !service.SameScopeSet(consent.Scopes, scopes) {
+		return scopes
+	}
+	return service.WithScopeConsent(scopes)
+}
+
 func (h *Handler) HandleToken(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("oauth.Handler.HandleToken")()
 	if err := r.ParseForm(); err != nil {
@@ -353,6 +422,10 @@ func (h *Handler) HandleToken(w http.ResponseWriter, r *http.Request) {
 	// Check for duplicate parameters
 	if hasDuplicateParams(r) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", "Duplicate parameters are not allowed")
+		return
+	}
+	if credentialsInURI(r) {
+		writeTokenError(w, http.StatusBadRequest, "invalid_request", "Client credentials must not be in the request URI")
 		return
 	}
 
@@ -374,6 +447,8 @@ func (h *Handler) HandleToken(w http.ResponseWriter, r *http.Request) {
 		h.HandleCIBAToken(w, r)
 	case "urn:ietf:params:oauth:grant-type:token-exchange":
 		h.handleTokenExchange(w, r)
+	case config.OpaqueToJWTGrant:
+		h.handleOpaqueToJWT(w, r)
 	case config.XAAJWTBearerGrant:
 		if h.cfg == nil || !h.cfg.XAA.Enabled {
 			writeTokenError(w, http.StatusBadRequest, "unsupported_grant_type", "Unsupported grant type: "+grantType)
@@ -391,6 +466,10 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", "Failed to parse request")
 		return
 	}
+	if credentialsInURI(r) {
+		writeTokenError(w, http.StatusBadRequest, "invalid_request", "Client credentials must not be in the request URI")
+		return
+	}
 
 	token := r.Form.Get("token")
 	tokenTypeHint := r.Form.Get("token_type_hint")
@@ -406,9 +485,13 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	clientID := client.ID
 
-	kind := h.ownedToken(clientID, token, tokenTypeHint)
-	if kind == "" {
+	kind, owner, found := h.tokenOwner(token, tokenTypeHint)
+	if !found {
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if owner != clientID {
+		writeTokenError(w, http.StatusBadRequest, "invalid_grant", "token was issued to another client")
 		return
 	}
 	if !h.revokeDPoP(w, r, client, token) {
@@ -419,7 +502,7 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 		if rt, err := h.tokenRepo.GetRefreshToken(token); err == nil && rt != nil {
 			_ = h.tokenRepo.RevokeRefreshToken(token)
 			if rt.AccessToken != "" {
-				_ = h.tokenRepo.RevokeAccessToken(rt.AccessToken)
+				_ = h.tokenRepo.RevokeStoredAccessToken(rt.AccessToken)
 			}
 		}
 	default:
@@ -432,12 +515,11 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// ownedToken reports which token type belongs to clientID.
-// RFC 7009 searches the hinted type first, then the other type.
-// A token issued to someone else is treated as not found so the response
-// does not reveal that the token exists.
-func (h *Handler) ownedToken(clientID, token, hint string) string {
-	defer telemetry.Step("oauth.Handler.ownedToken")()
+// tokenOwner reports the token type and the client that owns it.
+// An unknown token is not found. A token owned by someone else is found
+// so the caller can refuse the revocation.
+func (h *Handler) tokenOwner(token, hint string) (kind, owner string, found bool) {
+	defer telemetry.Step("oauth.Handler.tokenOwner")()
 	hint = strings.ToLower(strings.TrimSpace(hint))
 	order := []string{"refresh_token", "access_token"}
 	if hint == "access_token" {
@@ -450,22 +532,16 @@ func (h *Handler) ownedToken(clientID, token, hint string) string {
 			if err != nil || rt == nil {
 				continue
 			}
-			if rt.ClientID != clientID {
-				return ""
-			}
-			return kind
+			return kind, rt.ClientID, true
 		default:
 			at, err := h.tokenRepo.GetAccessToken(token)
 			if err != nil || at == nil {
 				continue
 			}
-			if at.ClientID != clientID {
-				return ""
-			}
-			return kind
+			return kind, at.ClientID, true
 		}
 	}
-	return ""
+	return "", "", false
 }
 
 func (h *Handler) HandleIntrospect(w http.ResponseWriter, r *http.Request) {
@@ -474,8 +550,16 @@ func (h *Handler) HandleIntrospect(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", "Failed to parse request")
 		return
 	}
+	if credentialsInURI(r) {
+		writeTokenError(w, http.StatusBadRequest, "invalid_request", "Client credentials must not be in the request URI")
+		return
+	}
 
-	clientID, clientSecret := presentedClient(r)
+	clientID, clientSecret, authErr := h.credentials(r)
+	if authErr != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+		return
+	}
 	client, err := h.clientRepo.GetByID(clientID)
 	if err != nil || client == nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
@@ -491,7 +575,16 @@ func (h *Handler) HandleIntrospect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
 		return
 	}
+	if result != nil && result.Active && result.OrgID != "" && h.orgs != nil {
+		if err := h.orgs.AcceptIssuance(result.OrgID, result.Sub); err != nil {
+			writeJSON(w, http.StatusOK, &service.Introspection{Active: false})
+			return
+		}
+	}
 	if result != nil && result.Active && result.Sub != "" && h.oidcHandler != nil {
+		if result.OrgID != "" {
+			result.OrgRole = h.oidcHandler.OrgRole(result.OrgID, result.Sub)
+		}
 		computed, err := h.oidcHandler.SubjectFor(r.Context(), result.ClientID, result.Sub)
 		if err != nil {
 			writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to resolve subject")
@@ -515,10 +608,30 @@ func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if h.dcrLimit != nil {
+		decision := h.dcrLimit.Take(h.registrationAddress(r), time.Now())
+		if !decision.OK {
+			writeRegistrationRejection(w, dcrpolicy.RateLimited(decision.RetryAfterSeconds))
+			return
+		}
+	}
+
+	record, rejection, ok := decodeRegistration(r)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "Invalid request body"})
+		return
+	}
+	if rejection != nil {
+		writeRegistrationRejection(w, rejection)
+		return
+	}
+	meta, rejection := dcrpolicy.ReviewMetadata(record, h.dcrAllowlist())
+	if rejection != nil {
+		writeRegistrationRejection(w, rejection)
+		return
+	}
 
 	var req struct {
-		RedirectURIs                          []string `json:"redirect_uris"`
-		TokenEndpointAuthMethod               string   `json:"token_endpoint_auth_method"`
 		GrantTypes                            []string `json:"grant_types"`
 		ResponseTypes                         []string `json:"response_types"`
 		ClientName                            string   `json:"client_name"`
@@ -531,49 +644,35 @@ func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request) {
 		BackchannelLogoutSessionRequired      *bool    `json:"backchannel_logout_session_required"`
 		PostLogoutRedirectURIs                []string `json:"post_logout_redirect_uris"`
 	}
-
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	encoded, err := json.Marshal(record)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "Invalid request body"})
 		return
 	}
-
+	if err := json.Unmarshal(encoded, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "Invalid request body"})
+		return
+	}
 	if req.ClientName == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "client_name is required"})
 		return
 	}
-
-	if len(req.RedirectURIs) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri", "error_description": "redirect_uris is required"})
-		return
-	}
-
-	for _, uri := range req.RedirectURIs {
-		if !isValidURI(uri) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri", "error_description": "Invalid redirect URI: " + uri})
-			return
-		}
-	}
-
-	if req.TokenEndpointAuthMethod == "" {
-		req.TokenEndpointAuthMethod = "client_secret_basic"
-	}
-
 	if len(req.GrantTypes) == 0 {
 		req.GrantTypes = []string{"authorization_code"}
 	}
-
 	if len(req.ResponseTypes) == 0 {
 		req.ResponseTypes = []string{"code"}
 	}
 
+	now := time.Now()
 	client := &models.Client{
 		ID:                                    uuid.New().String(),
 		Secret:                                mustGenerateToken(),
 		Name:                                  req.ClientName,
-		RedirectURIs:                          req.RedirectURIs,
+		RedirectURIs:                          meta.RedirectURIs,
 		GrantTypes:                            req.GrantTypes,
 		Scopes:                                service.StripManagement(strings.Fields(req.Scope)),
-		TokenEndpointAuthMethod:               req.TokenEndpointAuthMethod,
+		TokenEndpointAuthMethod:               "none",
 		DPoPBoundAccessTokens:                 req.DPoPBoundAccessTokens,
 		RequirePushedAuthorizationRequests:    req.RequirePushedAuthorizationRequests,
 		BackchannelTokenDeliveryMode:          req.BackchannelTokenDeliveryMode,
@@ -583,8 +682,9 @@ func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request) {
 		PostLogoutRedirectURIs:                req.PostLogoutRedirectURIs,
 		RegistrationSource:                    "dcr",
 		DCREnabled:                            true,
-		CreatedAt:                             time.Now(),
-		UpdatedAt:                             time.Now(),
+		SkipConsent:                           false,
+		CreatedAt:                             now,
+		UpdatedAt:                             now,
 	}
 
 	if err := h.clientRepo.Create(client); err != nil {
@@ -595,21 +695,22 @@ func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request) {
 		h.audit.Write("client", client.ID, "client.register", "client", client.ID, r, map[string]any{"name": client.Name, "source": "dcr"})
 	}
 
-	response := map[string]interface{}{
+	writeJSON(w, http.StatusCreated, map[string]any{
 		"client_id":                  client.ID,
-		"client_secret":              client.Secret,
 		"client_id_issued_at":        client.CreatedAt.Unix(),
-		"client_secret_expires_at":   0,
 		"redirect_uris":              client.RedirectURIs,
 		"token_endpoint_auth_method": client.TokenEndpointAuthMethod,
 		"grant_types":                client.GrantTypes,
 		"response_types":             req.ResponseTypes,
 		"client_name":                client.Name,
 		"scope":                      strings.Join(client.Scopes, " "),
-	}
-
-	writeJSON(w, http.StatusCreated, response)
+	})
 }
+
+// regexRedirectPrefix marks a saved redirect as a full-match regular
+// expression. Every other saved value is compared as an exact string, so a
+// dot in https://app.example/cb stays a dot.
+const regexRedirectPrefix = "regex:"
 
 func isValidRedirectURI(uri string, allowedURIs []string) bool {
 	defer telemetry.Step("oauth.isValidRedirectURI")()
@@ -617,6 +718,17 @@ func isValidRedirectURI(uri string, allowedURIs []string) bool {
 		return false
 	}
 	for _, allowed := range allowedURIs {
+		if strings.HasPrefix(allowed, regexRedirectPrefix) {
+			pattern := strings.TrimPrefix(allowed, regexRedirectPrefix)
+			re, err := regexp.Compile(`\A(?:` + pattern + `)\z`)
+			if err != nil {
+				continue
+			}
+			if re.MatchString(uri) {
+				return true
+			}
+			continue
+		}
 		if allowed == uri {
 			return true
 		}
@@ -673,6 +785,10 @@ func isValidURI(uri string) bool {
 	if IsOutOfBandRedirect(uri) {
 		return true
 	}
+	if strings.HasPrefix(uri, regexRedirectPrefix) {
+		_, err := regexp.Compile(`\A(?:` + strings.TrimPrefix(uri, regexRedirectPrefix) + `)\z`)
+		return err == nil && strings.TrimPrefix(uri, regexRedirectPrefix) != ""
+	}
 	parsed, err := url.Parse(uri)
 	if err != nil || parsed.Fragment != "" || parsed.Hostname() == "" {
 		return false
@@ -683,13 +799,28 @@ func isValidURI(uri string) bool {
 	return parsed.Scheme == "http" && parsed.Hostname() == "localhost"
 }
 
-func (h *Handler) issueAccessToken(ctx context.Context, clientID, userID, scope, tokenType string) (string, error) {
-	defer telemetry.Step("oauth.Handler.issueAccessToken")()
-	return h.issueAccessTokenFor(ctx, clientID, userID, scope, tokenType, "", "", "", "")
+func (h *Handler) stampCert(r *http.Request, token *models.AccessToken) {
+	defer telemetry.Step("oauth.Handler.stampCert")()
+	if token == nil || r == nil || h == nil || h.mtlsSvc == nil || h.cfg == nil || !h.cfg.Security.MTLS.CertBinding {
+		return
+	}
+	cert := h.mtlsSvc.ExtractClientCertificate(r)
+	if cert == nil {
+		return
+	}
+	token.CertThumbprint = h.mtlsSvc.GetCertificateThumbprint(cert)
 }
 
-func (h *Handler) issueAccessTokenFor(ctx context.Context, clientID, userID, scope, tokenType, orgID, orgSlug, resource, actor string) (string, error) {
+func (h *Handler) issueAccessToken(ctx context.Context, clientID, userID, scope, tokenType, dpopJKT string) (string, error) {
+	defer telemetry.Step("oauth.Handler.issueAccessToken")()
+	return h.issueAccessTokenFor(ctx, clientID, userID, scope, tokenType, "", "", "", "", dpopJKT)
+}
+
+func (h *Handler) issueAccessTokenFor(ctx context.Context, clientID, userID, scope, tokenType, orgID, orgSlug, resource, actor, dpopJKT string) (string, error) {
 	defer telemetry.Step("oauth.Handler.issueAccessTokenFor")()
+	if err := h.refuseOrgGrant(orgID, userID); err != nil {
+		return "", err
+	}
 	format := ""
 	var lifetime time.Duration
 	if h.cfg != nil {
@@ -700,7 +831,15 @@ func (h *Handler) issueAccessTokenFor(ctx context.Context, clientID, userID, sco
 		if h.oidcHandler == nil {
 			return "", fmt.Errorf("jwt access tokens require the oidc handler")
 		}
-		return h.oidcHandler.CreateAccessTokenJWT(ctx, clientID, userID, scope, tokenType, lifetime, orgID, orgSlug, resource, actor)
+		public, selected := service.SplitScopeConsent(scope)
+		extra := map[string]any{}
+		if dpopJKT != "" {
+			extra["cnf"] = map[string]string{"jkt": dpopJKT}
+		}
+		if selected {
+			extra[service.ScopeConsentClaim] = service.ScopeConsentValue
+		}
+		return h.oidcHandler.CreateAccessTokenJWT(ctx, clientID, userID, public, tokenType, lifetime, orgID, orgSlug, resource, actor, extra)
 	}
 	return crypto.GenerateToken()
 }
@@ -779,6 +918,76 @@ func (h *Handler) needsOrgChoice(client *models.Client, userID, requested string
 	return h.orgs.NeedsChoice(client, userID, requested)
 }
 
+// OrgScreen is the organization step for one authorize request.
+// Show means the browser renders /organization. Empty means there is nothing to pick.
+type OrgScreen struct {
+	Show  bool
+	Empty bool
+}
+
+// OrgScreen reports whether this authorize request stops on the organization page.
+// A dynamically registered client always stops when it has not named an organization,
+// including when the user has one membership. A first-party client stops only when
+// there is more than one membership. prompt=select_account shows the page again.
+func (h *Handler) OrgScreen(clientID, userID, requested, prompt string) (OrgScreen, error) {
+	defer telemetry.Step("oauth.Handler.OrgScreen")()
+	var client *models.Client
+	if h != nil && clientID != "" {
+		if loaded, code, _ := h.resolveClient(context.Background(), clientID, ""); code == "" {
+			client = loaded
+		}
+	}
+	return h.orgScreen(client, userID, requested, prompt)
+}
+
+func (h *Handler) orgScreen(client *models.Client, userID, requested, prompt string) (OrgScreen, error) {
+	defer telemetry.Step("oauth.Handler.orgScreen")()
+	if h == nil || h.orgs == nil || !h.orgs.Enabled() {
+		return OrgScreen{}, nil
+	}
+	if client != nil && strings.TrimSpace(client.OrgID) != "" {
+		return OrgScreen{}, nil
+	}
+	orgs, err := h.orgs.ListForUser(userID)
+	if err != nil {
+		return OrgScreen{}, err
+	}
+	force := promptHas(prompt, "select_account")
+	named := strings.TrimSpace(requested) != ""
+	if dcrRegistered(client) {
+		if !named || force {
+			if len(orgs) == 0 {
+				return OrgScreen{Show: true, Empty: true}, nil
+			}
+			return OrgScreen{Show: true, Empty: false}, nil
+		}
+		return OrgScreen{}, nil
+	}
+	if force {
+		if len(orgs) == 0 {
+			return OrgScreen{Show: true, Empty: true}, nil
+		}
+		return OrgScreen{Show: true, Empty: false}, nil
+	}
+	if !named && len(orgs) > 1 {
+		return OrgScreen{Show: true, Empty: false}, nil
+	}
+	return OrgScreen{}, nil
+}
+
+func promptHas(prompt, token string) bool {
+	defer telemetry.Step("oauth.promptHas")()
+	if prompt == "" || token == "" {
+		return false
+	}
+	for _, part := range strings.Fields(prompt) {
+		if part == token {
+			return true
+		}
+	}
+	return false
+}
+
 // NeedsOrgChoice reports whether /organization should be shown for this
 // authorize request. clientID is loaded when it names a real client.
 func (h *Handler) NeedsOrgChoice(clientID, userID, requested string) (bool, error) {
@@ -812,6 +1021,30 @@ func (h *Handler) orgSlug(orgID string) string {
 	return org.Slug
 }
 
+// refuseOrgGrant blocks a new access token for a deleted organization or a
+// user who is no longer a member. An empty orgID is not an organization grant.
+func (h *Handler) refuseOrgGrant(orgID, userID string) error {
+	defer telemetry.Step("oauth.Handler.refuseOrgGrant")()
+	if h == nil || h.orgs == nil || strings.TrimSpace(orgID) == "" {
+		return nil
+	}
+	return h.orgs.AcceptIssuance(orgID, userID)
+}
+
+func orgIssuanceDenied(err error) bool {
+	defer telemetry.Step("oauth.orgIssuanceDenied")()
+	return errors.Is(err, service.ErrOrgInvalid) || errors.Is(err, service.ErrOrgDenied) || errors.Is(err, service.ErrOrgDisabled)
+}
+
+func writeAccessTokenFailure(w http.ResponseWriter, err error) {
+	defer telemetry.Step("oauth.writeAccessTokenFailure")()
+	if orgIssuanceDenied(err) {
+		writeTokenError(w, http.StatusBadRequest, "invalid_grant", "organization is not available")
+		return
+	}
+	writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to generate access token")
+}
+
 func (h *Handler) applyOrg(client *models.Client, user *models.User, requested string) (string, string, string, string) {
 	defer telemetry.Step("oauth.Handler.applyOrg")()
 	if h == nil || h.orgs == nil {
@@ -819,6 +1052,12 @@ func (h *Handler) applyOrg(client *models.Client, user *models.User, requested s
 			return "", "", "invalid_request", "organizations are disabled"
 		}
 		return "", "", "", ""
+	}
+	// A dynamically registered client records an organization only when the
+	// request names one, or the client itself is bound. Domain autolookup
+	// does not fill that in.
+	if dcrRegistered(client) && h.orgs.Enabled() && (client == nil || strings.TrimSpace(client.OrgID) == "") && strings.TrimSpace(requested) == "" {
+		return "", "", "access_denied", service.OrgEmptyDescription
 	}
 	choice, err := h.orgs.Resolve(client, user, requested)
 	if err == nil && choice == nil {
@@ -898,6 +1137,7 @@ func writeTokenError(w http.ResponseWriter, status int, code, description string
 
 func writeTokenResponse(w http.ResponseWriter, accessToken, refreshToken string, expiresIn int, tokenType, scope string) {
 	defer telemetry.Step("oauth.writeTokenResponse")()
+	scope = service.PresentScope(scope)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
@@ -922,6 +1162,7 @@ func writeTokenResponse(w http.ResponseWriter, accessToken, refreshToken string,
 
 func writeOIDCTokenResponse(w http.ResponseWriter, accessToken, refreshToken, idToken string, expiresIn int, tokenType, scope string) {
 	defer telemetry.Step("oauth.writeOIDCTokenResponse")()
+	scope = service.PresentScope(scope)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")

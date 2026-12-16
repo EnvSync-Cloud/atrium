@@ -105,6 +105,7 @@ security:
   allow_plain_pkce: true
   oob_helper: false
   hash_algo: internal/hashalgo/algo.go
+  data_key: replace-me
   trusted_proxies: []
   disable_registration: false
   disable_social_registration: false
@@ -180,6 +181,9 @@ branding:
 registration:
   dcr_enabled: true
   cimd_enabled: false
+  dcr_redirect_allowlist: []
+  dcr_rate_limit_max: 10
+  dcr_rate_limit_window_ms: 60000
 
 social:
   providers: []
@@ -243,6 +247,7 @@ oidc:
     - urn:ietf:params:oauth:grant-type:device_code
     - urn:openid:params:grant-type:ciba
     - urn:ietf:params:oauth:grant-type:token-exchange
+    - urn:atrium:params:oauth:grant-type:opaque-to-jwt
 ```
 
 `init` fills `management` and `oidc.pairwise_salt`. The lists under
@@ -256,8 +261,35 @@ mode, sign-in, forgot-password, and that grant look up the mailbox. A
 mailbox is stored in lowercase, and a second account cannot reuse it,
 including when the identifier is `username`.
 
+`security.identifier_first` is false unless set. When it is true, the
+sign-in page asks for the identifier first. The next submit looks the
+account up. An account with no password and `migration_pending` is sent
+the email code and never sees a password field. Any other account is
+shown the password field, with social buttons under it when providers
+are configured. The password grant is unchanged.
+
+`security.disable_passwords` is false unless set. When it is true, browser
+sign-in and the password grant do not accept a password. `security.passwordless_mode`
+is `otp` (the default) or `link`. `otp` emails a 6-digit code (`login_otp`,
+10 minutes) and signs the browser in when the code matches. `link` emails
+a one-time URL (`login_link`, 10 minutes) and signs the browser in when it
+is opened. An unknown identifier gets the same screen and no mail. Forgot
+and reset are refused. Migration password setup is not used while passwords
+are disabled. `smtp.enabled`, `smtp.host`, and `smtp.from` are required,
+and startup fails without them.
+
 `security.password` is checked when a password is set. `block_username`
 rejects a password that contains the username.
+
+A migrated account has an empty password and `migration_pending`. The
+next browser sign-in emails a 6-digit code (`migrate_otp`, 10 minutes),
+then requires a new password before any OAuth code is issued. The
+password grant returns `migration_required` and does not send mail.
+`POST /api/users/{id}/migration-notice` sends `migrate_notice` with no
+code. An empty password with `migration_pending` false, such as a SAML
+account, does not receive the code, and forgot-password does not attach
+one. Restore and import accept that empty hash only together with the
+flag.
 
 `security.access_token_format` is `opaque` or `jwt`. Opaque is the
 default. Access tokens are never encrypted. ID tokens and UserInfo are
@@ -284,6 +316,14 @@ the string. `MD5`, `SHA256`, `SHA512`, `SHA3512`, `SHA2_128`, and
 SHA-256 key because SHA-2 has no 128-bit hash. New passwords should
 stay on bcrypt or argon2id.
 
+`security.data_key` is required. It is 32 bytes of standard base64.
+`atrium-cli init` writes one. Startup refuses to serve when it is
+missing or the wrong length. Client secrets are encrypted with this
+key. Opaque access tokens and refresh tokens are stored as SHA-256.
+A JWT access token is not stored; the row keeps its `jti`. The key
+stays in the config file, not in the database. Changing it does not
+decrypt old secrets. Set each client secret again if you replace it.
+
 ## Mail templates
 
 `email.templates_dir` replaces the built-in messages. Each file is
@@ -305,7 +345,18 @@ default server never selects an organization.
 `org.enabled_domain_based_autolookup` requires `org.enabled`. It selects
 an organization from the user's email domain only when they are already
 a member. It does not create a membership. Naming an organization the
-user is not in returns `access_denied`.
+user is not in returns `access_denied`. Domain autolookup does not fill
+an organization for a dynamically registered client. That client records
+`org_id` only from the organization page, an `organization` parameter,
+or a client that is bound to one organization.
+
+An optional scope is a checkbox when it is in `oidc.optional_scopes` or
+marked optional in the scope table, and the client requested it. A
+dynamically registered client gets one checkbox per requested catalog
+scope even when `optional_scopes` on the client record is empty. The
+box starts clear. `token_vault` is labeled "Provide agent access to
+Token Vault" when the catalog label is empty or repeats the scope name.
+A label that differs from the scope name is shown as written.
 
 `push.enabled` defaults to false. It registers authenticator devices
 for a later wake signal. It does not change `/oauth/device`.
@@ -347,7 +398,17 @@ the salt is empty. `init` generates a salt. Changing the salt changes
 every pairwise subject.
 
 `oidc.claim_mappings` can add claims from the user record. A mapping
-cannot set `sub`, `iss`, `aud`, `exp`, `iat`, `org_id`, or `org_slug`.
+cannot set `sub`, `iss`, `aud`, `exp`, `iat`, `org_id`, `org_slug`,
+or `org_role`.
+
+`source` `attr.<key>` reads one `attributes` value. `user.<key>` reads
+one `user_metadata` value. `const:<text>` writes that text.
+`username`, `email`, `email_verified`, `phone`, `given_name`, and
+`family_name` read those profile fields. A source of `sub` copies the
+subject the client receives. For a pairwise client that value is the
+sector identifier, not the local account id. The claim is added when
+the token includes every scope named on the mapping. An empty scope
+list adds the claim on every token.
 
 ## Social login
 
@@ -422,8 +483,20 @@ xaa:
 ## Other switches
 
 `registration.dcr_enabled` allows `POST /oauth/register`. Dynamic
-registration cannot mint the `management` scope. `registration.cimd_enabled`
-allows an `https` client id that points at a metadata document.
+registration cannot mint the `management` scope. While it is on, a
+dynamic client is public: `token_endpoint_auth_method` must be `none`,
+each redirect URI is loopback (`localhost`, `127.0.0.1`, or `[::1]`) or
+an exact `registration.dcr_redirect_allowlist` entry, and the
+authorization endpoint requires S256 PKCE. Consent stays on for that
+client. The allow-list is empty by default. Host case and the default
+ports 80 and 443 are normalized; the path and query stay significant.
+`registration.dcr_rate_limit_max` defaults to 10 attempts per
+`registration.dcr_rate_limit_window_ms` milliseconds (default 60000).
+The window is a millisecond count, not a Go duration. The limit is
+counted in this process and is not shared with another process. It uses
+the same client address as the rest of Atrium (`security.trusted_proxies`).
+`registration.cimd_enabled` allows an `https` client id that points at a
+metadata document.
 
 `security.bot_protection.provider` empty skips the check. `turnstile`
 uses Cloudflare Turnstile. Any other value is checked with Google
@@ -444,6 +517,19 @@ stderr. `json` prints one JSON object per record.
 `telemetry.enabled` defaults to false. Turning it on requires
 `telemetry.otlp_endpoint`. An empty endpoint with tracing enabled is a
 startup error. See [Deploy](DEPLOY.md).
+
+## Operator console
+
+`dashboard.enabled` defaults to false. Set it to true to serve `/dashboard`.
+Sign in with the management client id and secret. The session cookie lasts
+`dashboard.session_lifetime`, which defaults to 8h.
+
+The console can edit this file. A saved change is on disk immediately and
+takes effect after the process starts again. In Docker, the console can
+stop the process when `ATRIUM_IN_DOCKER=1`. `restart: unless-stopped` brings
+the container back. The config file must be mounted read-write, and uid
+65534 must be able to write it. Leave a secret field blank to keep the
+value already in the file.
 
 ## Related
 

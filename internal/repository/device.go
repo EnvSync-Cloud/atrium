@@ -76,6 +76,19 @@ func (r *DeviceCodeRepository) UpdateStatus(deviceCode, status string) error {
 	return err
 }
 
+func (r *DeviceCodeRepository) SetScopes(deviceCode string, scopes []string) error {
+	defer telemetry.Step("repository.DeviceCodeRepository.SetScopes")()
+	if scopes == nil {
+		scopes = []string{}
+	}
+	raw, err := json.Marshal(scopes)
+	if err != nil {
+		return err
+	}
+	_, err = r.db.Exec(`UPDATE device_codes SET scopes = ? WHERE device_code = ?`, string(raw), deviceCode)
+	return err
+}
+
 func (r *DeviceCodeRepository) Approve(deviceCode, userID, sessionID string, authTime time.Time) error {
 	defer telemetry.Step("repository.DeviceCodeRepository.Approve")()
 	var at any

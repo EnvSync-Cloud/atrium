@@ -3,7 +3,7 @@ const http = require("node:http");
 const { startServer } = require("../support/server");
 const { pkcePair, shortID } = require("../support/pkce");
 const {
-  createUser, createClient, tokenRequest, introspect, revoke, userInfo, decodeJwt, readBody,
+  createUser, createClient, tokenRequest, introspect, revoke, userInfo, decodeJwt, readBody, redirectError,
 } = require("../support/oauth");
 const { newPage, authorize, closeBrowser, submitLogin, waitForCallback, callbackURL } = require("../support/browser");
 
@@ -304,7 +304,7 @@ describe("standard OAuth flows", function () {
     await page.context().close();
   });
 
-  it("registers a client dynamically and uses its secret", async function () {
+  it("registers a public client dynamically", async function () {
     const registered = await readBody(await fetch(`${server.base}/oauth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -313,13 +313,15 @@ describe("standard OAuth flows", function () {
         redirect_uris: [redirectURI],
         grant_types: ["client_credentials"],
         scope: "openid",
+        token_endpoint_auth_method: "none",
       }),
     }));
     assert.equal(registered.status, 201, JSON.stringify(registered.body));
+    assert.equal(registered.body.client_secret, undefined);
     const issued = await tokenRequest(server.base, {
       grant_type: "client_credentials",
       scope: "openid",
-    }, { id: registered.body.client_id, secret: registered.body.client_secret });
+    }, { id: registered.body.client_id });
     assert.equal(issued.status, 200, JSON.stringify(issued.body));
   });
 
@@ -387,8 +389,8 @@ describe("standard OAuth flows", function () {
     url.searchParams.set("code_challenge", pkce.challenge);
     url.searchParams.set("code_challenge_method", pkce.method);
     const response = await fetch(url, { redirect: "manual" });
-    const body = await response.json();
-    assert.equal(response.status, 302);
+    const body = redirectError(response);
+    assert.equal(body.status, 302);
     assert.equal(body.error, "login_required");
     assert.doesNotMatch(JSON.stringify(body), /<form/);
   });
@@ -431,9 +433,9 @@ describe("standard OAuth flows", function () {
     url.searchParams.set("redirect_uri", redirectURI);
     url.searchParams.set("response_type", "token");
     url.searchParams.set("scope", "openid");
-    const response = await fetch(url);
-    const body = await response.json();
-    assert.equal(response.status, 400);
+    const response = await fetch(url, { redirect: "manual" });
+    const body = redirectError(response);
+    assert.equal(body.status, 302);
     assert.equal(body.error, "unauthorized_client");
   });
 

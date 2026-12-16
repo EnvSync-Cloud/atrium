@@ -455,16 +455,7 @@ func userAccessToken(t *testing.T, ts *httptest.Server) string {
 	t.Helper()
 	mgmt := managementAccessToken(t, ts.URL)
 	createUser(t, ts.URL, mgmt)
-	reg, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"User","redirect_uris":["https://example.com/cb"],"grant_types":["password"],"scope":"openid"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var client struct {
-		ID     string `json:"client_id"`
-		Secret string `json:"client_secret"`
-	}
-	_ = json.NewDecoder(reg.Body).Decode(&client)
-	_ = reg.Body.Close()
+	client := registerClient(t, ts.URL, `{"client_name":"User","redirect_uris":["https://example.com/cb"],"grant_types":["password"],"scope":"openid"}`)
 	form := url.Values{}
 	form.Set("grant_type", "password")
 	form.Set("username", "ada")

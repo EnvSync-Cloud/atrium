@@ -150,6 +150,31 @@ async function restoreSessionCookies(page) {
   await page.context().addCookies(page._oauthCookies);
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Radio values are organization ids. Callers still name a slug or a name.
+async function checkOrganization(page, org) {
+  const radios = page.locator('input[type="radio"][name="organization"]');
+  const count = await radios.count();
+  for (let i = 0; i < count; i += 1) {
+    const radio = radios.nth(i);
+    if ((await radio.getAttribute("value")) === org) {
+      await radio.check();
+      return;
+    }
+  }
+  const named = page.getByRole("radio", {
+    name: new RegExp(`(^|\\s)${escapeRegExp(org)}(\\s|$)`, "i"),
+  });
+  try {
+    await named.check();
+  } catch (err) {
+    await failDump(page, err);
+  }
+}
+
 async function authorize(page, url, options) {
   await page.goto(url);
   if (page.url().includes("/login")) {
@@ -165,13 +190,13 @@ async function authorize(page, url, options) {
       throw new Error(`organization selector was not expected\nURL ${page.url()}`);
     }
     if (options && options.org) {
-      await page.locator(`input[name="organization"][value="${options.org}"]`).check();
+      await checkOrganization(page, options.org);
     } else {
-      await page.locator('input[name="organization"]').first().check();
+      await page.locator('input[type="radio"][name="organization"]').first().check();
     }
     await Promise.all([
       page.waitForURL((current) => !String(current).includes("/organization"), { timeout: 20000 }),
-      page.locator("button[type=submit]").click(),
+      page.getByRole("button", { name: "Continue", exact: true }).click(),
     ]);
     await waitForStep(page);
   }
