@@ -191,3 +191,34 @@ jobs:
           subject-name: docker.io/bravo68web/atrium
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+      - name: Log in to the private registry
+        uses: docker/login-action@v3.7.0
+        with:
+          registry: ${{ secrets.WHARF_REGISTRY }}
+          username: ${{ secrets.WHARF_USERNAME }}
+          password: ${{ secrets.WHARF_PASSWORD }}
+
+      - name: Copy the image to the private registry
+        env:
+          REGISTRY: ${{ secrets.WHARF_REGISTRY }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -eu
+          found=0
+          while IFS= read -r tag; do
+            case "$tag" in
+              ghcr.io/bravo68web/atrium:*)
+                ref="${tag#ghcr.io/}"
+                docker buildx imagetools create -t "$REGISTRY/$ref" "ghcr.io/bravo68web/atrium@$DIGEST"
+                found=1
+                ;;
+            esac
+          done <<EOF
+          $TAGS
+          EOF
+          if [ "$found" -eq 0 ]; then
+            echo "no GHCR tags to copy" >&2
+            exit 1
+          fi
