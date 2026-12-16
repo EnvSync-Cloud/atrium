@@ -133,19 +133,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3.7.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Image tags
         id: meta
         uses: docker/metadata-action@v5.10.0
         with:
-          images: |
-            ghcr.io/envsync-cloud/atrium
-            envsync-cloud/atrium
+          images: ghcr.io/envsync-cloud/atrium
           tags: |
             type=semver,pattern={{version}},value=${{ needs.channel.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.channel.outputs.tag }}
@@ -182,13 +174,6 @@ jobs:
         uses: actions/attest-build-provenance@v2.4.0
         with:
           subject-name: ghcr.io/envsync-cloud/atrium
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
-
-      - name: Attest the Docker Hub image
-        uses: actions/attest-build-provenance@v2.4.0
-        with:
-          subject-name: docker.io/envsync-cloud/atrium
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
