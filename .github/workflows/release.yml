@@ -145,7 +145,7 @@ jobs:
         with:
           images: |
             ghcr.io/envsync-cloud/atrium
-            envsync-cloud/atrium
+            bravo68web/atrium
           tags: |
             type=semver,pattern={{version}},value=${{ needs.channel.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.channel.outputs.tag }}
@@ -188,7 +188,7 @@ jobs:
       - name: Attest the Docker Hub image
         uses: actions/attest-build-provenance@v2.4.0
         with:
-          subject-name: docker.io/envsync-cloud/atrium
+          subject-name: docker.io/bravo68web/atrium
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
