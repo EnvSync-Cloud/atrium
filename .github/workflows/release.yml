@@ -144,8 +144,8 @@ jobs:
         uses: docker/metadata-action@v5.10.0
         with:
           images: |
-            ghcr.io/bravo68web/atrium
-            bravo68web/atrium
+            ghcr.io/envsync-cloud/atrium
+            envsync-cloud/atrium
           tags: |
             type=semver,pattern={{version}},value=${{ needs.channel.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.channel.outputs.tag }}
@@ -181,14 +181,14 @@ jobs:
       - name: Attest the GHCR image
         uses: actions/attest-build-provenance@v2.4.0
         with:
-          subject-name: ghcr.io/bravo68web/atrium
+          subject-name: ghcr.io/envsync-cloud/atrium
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
       - name: Attest the Docker Hub image
         uses: actions/attest-build-provenance@v2.4.0
         with:
-          subject-name: docker.io/bravo68web/atrium
+          subject-name: docker.io/envsync-cloud/atrium
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
@@ -209,9 +209,9 @@ jobs:
           found=0
           while IFS= read -r tag; do
             case "$tag" in
-              ghcr.io/bravo68web/atrium:*)
+              ghcr.io/envsync-cloud/atrium:*)
                 ref="${tag#ghcr.io/}"
-                docker buildx imagetools create -t "$REGISTRY/$ref" "ghcr.io/bravo68web/atrium@$DIGEST"
+                docker buildx imagetools create -t "$REGISTRY/$ref" "ghcr.io/envsync-cloud/atrium@$DIGEST"
                 found=1
                 ;;
             esac
