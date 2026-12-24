@@ -415,6 +415,117 @@ func (h *Handler) renderDevice(w http.ResponseWriter, r *http.Request, userCode,
 		html.EscapeString(errMsg), html.EscapeString(data["CSRFToken"].(string)), html.EscapeString(userCode))
 }
 
+func (h *Handler) HandleDeviceApprove(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("oauth.Handler.HandleDeviceApprove")()
+	var body struct {
+		UserCode string `json:"user_code"`
+		UserID   string `json:"user_id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	userCode := normalizeUserCode(body.UserCode)
+	if userCode == "" {
+		userCode = normalizeUserCode(r.URL.Query().Get("user_code"))
+	}
+	userID := strings.TrimSpace(body.UserID)
+	if userID == "" {
+		userID = strings.TrimSpace(r.URL.Query().Get("user_id"))
+	}
+	if userCode == "" || userID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":             "invalid_request",
+			"error_description": "user_code and user_id are required",
+		})
+		return
+	}
+
+	dc, err := h.deviceRepo.GetByUserCode(userCode)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error":             "not_found",
+			"error_description": "Device grant not found",
+		})
+		return
+	}
+	if time.Now().After(dc.ExpiresAt) || dc.Status == "expired" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":             "expired_token",
+			"error_description": "Device grant expired",
+		})
+		return
+	}
+	if dc.Status == "denied" {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":             "access_denied",
+			"error_description": "Device grant was denied",
+		})
+		return
+	}
+
+	user, err := h.userRepo.GetByID(userID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error":             "not_found",
+			"error_description": "User not found",
+		})
+		return
+	}
+	if user.Disabled {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":             "access_denied",
+			"error_description": "User is disabled",
+		})
+		return
+	}
+
+	if dc.Status == "approved" {
+		if dc.UserID != "" && dc.UserID != userID {
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error":             "invalid_grant",
+				"error_description": "Device grant already approved",
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":    "approved",
+			"user_code": dc.UserCode,
+			"user_id":   userID,
+			"client_id": dc.ClientID,
+		})
+		return
+	}
+	if dc.Status != "pending" {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":             "invalid_grant",
+			"error_description": "Device grant is not pending",
+		})
+		return
+	}
+
+	if err := h.deviceRepo.Approve(dc.DeviceCode, userID, "", time.Time{}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":             "server_error",
+			"error_description": "Failed to approve device grant",
+		})
+		return
+	}
+	if h.q != nil {
+		_ = h.q.Approve(dc.DeviceCode, userID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":    "approved",
+		"user_code": dc.UserCode,
+		"user_id":   userID,
+		"client_id": dc.ClientID,
+	})
+}
+
+func normalizeUserCode(code string) string {
+	defer telemetry.Step("oauth.normalizeUserCode")()
+	return strings.ToUpper(strings.TrimSpace(code))
+}
+
 func (h *Handler) renderDeviceDone(w http.ResponseWriter, approved bool) {
 	defer telemetry.Step("oauth.Handler.renderDeviceDone")()
 	data := map[string]any{"Done": true, "Approved": approved, "Error": "", "Confirm": false}

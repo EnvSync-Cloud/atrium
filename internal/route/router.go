@@ -304,6 +304,8 @@ func mountManagement(mgmt chi.Router, r *Router) {
 		r3.Post("/{authReqID}/deny", r.oauthHandler.HandleCIBADeny)
 	})
 
+	mgmt.Post("/devices/approve", r.oauthHandler.HandleDeviceApprove)
+
 	mgmt.Route("/scopes", func(r3 chi.Router) {
 		r3.Get("/", r.managementCtrl.HandleListScopes)
 		r3.Post("/", r.managementCtrl.HandleCreateScope)
