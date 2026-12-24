@@ -11,6 +11,18 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+func TestDashboardPreviewIgnoresDebugFlag(t *testing.T) {
+	ctrl := previewController(t, false)
+	rr := httptest.NewRecorder()
+	ctrl.ServePagePreview(rr, httptest.NewRequest(http.MethodGet, "/dashboard/preview/pages/login", nil), "login", "client")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Continue to Field Notes") {
+		t.Fatalf("preview %d %s", rr.Code, rr.Body.String())
+	}
+	if rr.Header().Get("X-Frame-Options") != "SAMEORIGIN" {
+		t.Fatalf("frame %s", rr.Header().Get("X-Frame-Options"))
+	}
+}
+
 func TestPreviewStaysOff(t *testing.T) {
 	ctrl := previewController(t, false)
 	if ctrl.PreviewEnabled() {
@@ -41,6 +53,9 @@ func TestPreviewCatalog(t *testing.T) {
 	body := consent.Body.String()
 	if !strings.Contains(body, "Field Notes") || !strings.Contains(body, "Sign you in") || !strings.Contains(body, "openid") || !strings.Contains(body, "Finance Agent") || !strings.Contains(body, "notes.read") {
 		t.Fatalf("consent %s", body)
+	}
+	if !strings.Contains(body, "Custom A") || !strings.Contains(body, "Reads custom records") || !strings.Contains(body, `name="optional_scope" value="custom_a">`) || strings.Contains(body, `name="optional_scope" value="notes.read"`) || strings.Contains(body, " checked") {
+		t.Fatalf("optional scope %s", body)
 	}
 	missing := previewGet(t, router, "/preview/nope")
 	if missing.Code != http.StatusNotFound {

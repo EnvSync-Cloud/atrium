@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
@@ -18,6 +19,7 @@ import (
 	"github.com/bravo68web/atrium/internal/cache"
 	"github.com/bravo68web/atrium/internal/config"
 	"github.com/bravo68web/atrium/internal/controller"
+	"github.com/bravo68web/atrium/internal/dashboard"
 	"github.com/bravo68web/atrium/internal/database"
 	"github.com/bravo68web/atrium/internal/handlers/oauth"
 	"github.com/bravo68web/atrium/internal/hashalgo"
@@ -91,7 +93,15 @@ func Build(cfg *config.Config, db *database.DB, q queue.Queue, shared *redis.Cli
 	log.Info("password hasher", "id", hasher.ID(), "file", hashalgo.CanonicalRel)
 
 	conn := db
+	dataKey, err := config.DecodeDataKey(cfg.Security.DataKey)
+	if err != nil {
+		return nil, err
+	}
 	clientRepo := repository.NewClientRepository(conn)
+	clientRepo.SetKey(dataKey)
+	if err := repository.SealPlaintextSecrets(conn, dataKey); err != nil {
+		return nil, err
+	}
 	userRepo := repository.NewUserRepository(conn)
 	tokenRepo := repository.NewTokenRepository(conn)
 	authCodeRepo := repository.NewAuthCodeRepository(conn)
@@ -119,6 +129,9 @@ func Build(cfg *config.Config, db *database.DB, q queue.Queue, shared *redis.Cli
 	if err != nil {
 		return nil, fmt.Errorf("failed to create OIDC handler: %w", err)
 	}
+	oidcHandler.SetDataKey(dataKey)
+	oidcHandler.UseTokenVerifier()
+	tokenRepo.SetAccessVerifier(oidcHandler.AccessTokenJTI)
 
 	store, redisClient, err := openCache(cfg, shared)
 	if err != nil {
@@ -148,6 +161,9 @@ func Build(cfg *config.Config, db *database.DB, q queue.Queue, shared *redis.Cli
 	}
 
 	dpopSvc := service.NewDPoPServiceWithCache(store)
+	if cfg.Security.DPoP.ProofLifetime > 0 {
+		dpopSvc.SetMaxAge(time.Duration(cfg.Security.DPoP.ProofLifetime) * time.Second)
+	}
 	mtlsSvc := service.NewMTLSService()
 	if cfg.Server.TLS.CRLFile != "" {
 		if err := mtlsSvc.SetCRLPath(cfg.Server.TLS.CRLFile); err != nil {
@@ -185,12 +201,18 @@ func Build(cfg *config.Config, db *database.DB, q queue.Queue, shared *redis.Cli
 	oauthHandler.SetWebhooks(hooks)
 	orgs := service.NewOrgService(repository.NewOrgRepository(conn), cfg)
 	oauthHandler.SetOrgs(orgs)
+	access := service.NewAccessService(repository.NewRoleRepository(conn), resourceRepo, userRepo, repository.NewOrgRepository(conn))
+	oauthHandler.SetAccess(access)
+	oauthHandler.SetScopeRepo(scopeRepo)
 
 	clientSvc := service.NewClientService(clientRepo)
 	tokenSvc := service.NewTokenService(tokenRepo)
 	auditLog := service.NewAuditLog(repository.NewAuditRepository(conn))
 	mgmtCtrl := controller.NewManagementController(clientSvc, userSvc, tokenSvc, totpSvc, scopeRepo, resourceRepo, consentRepo, accountSvc, sessionSvc, tokenRepo)
+	mgmtCtrl.SetManagementClientID(cfg.Management.ClientID)
+	mgmtCtrl.SetClientKeys(service.NewClientKeyService(clientRepo, cfg.Security.Issuer, cfg.OIDC.KeyRetain))
 	mgmtCtrl.SetOrgs(orgs)
+	mgmtCtrl.SetAccess(access)
 	mgmtCtrl.SetWebhooks(hooks)
 	mgmtCtrl.SetAudit(auditLog)
 	mgmtCtrl.SetKeys(oidcHandler.GetKeySet(), cfg.OIDC.KeyRetain)
@@ -256,6 +278,22 @@ func Build(cfg *config.Config, db *database.DB, q queue.Queue, shared *redis.Cli
 
 	rt := route.NewRouter(mgmtCtrl, webCtrl, oauthHandler, oidcHandler, pushHandler, aauthHandler, accountCtrl, authn, root.OpenAPISpec, root.TemplateFS)
 	rt.SetContentSecurityPolicy(service.ContentSecurityPolicy(cfg.Security.BotProtection.Provider))
+	if cfg.Dashboard.Enabled {
+		dash := dashboard.New(dashboard.Options{
+			Config:  cfg,
+			Clients: clientSvc,
+			Issue: func(id, secret string) (string, int, string) {
+				return dashboard.IssueClientCredentials(oauthHandler.HandleToken, id, secret)
+			},
+			API:       rt.GetMux(),
+			Orgs:      orgs.ListForUser,
+			Resources: mgmtCtrl,
+			Pages:     webCtrl,
+			Secure:    cfg.Server.TLS.Enabled,
+			InDocker:  dashboard.InDocker(),
+		})
+		dash.Mount(rt.GetMux())
+	}
 	jobs, notifyRedis, err := openNotify(cfg, shared, redisClient)
 	if err != nil {
 		closeRedis(redisClient)

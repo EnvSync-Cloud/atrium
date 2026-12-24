@@ -12,8 +12,9 @@ CLIENT=$(curl -s -X POST "$SERVER/oauth/register" \
     -H "Content-Type: application/json" \
     -d '{
         "client_name": "DPoP Test Client",
-        "redirect_uris": ["https://example.com/callback"],
+        "redirect_uris": ["http://127.0.0.1/callback"],
         "grant_types": ["authorization_code", "client_credentials"],
+        "token_endpoint_auth_method": "none",
         "scope": "openid profile",
         "dpop_bound_access_tokens": true
     }')

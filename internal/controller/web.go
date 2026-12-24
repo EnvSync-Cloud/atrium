@@ -16,6 +16,7 @@ import (
 	"github.com/bravo68web/atrium/internal/branding"
 	"github.com/bravo68web/atrium/internal/config"
 	"github.com/bravo68web/atrium/internal/handlers/oauth"
+	"github.com/bravo68web/atrium/internal/mailer"
 	"github.com/bravo68web/atrium/internal/models"
 	"github.com/bravo68web/atrium/internal/push"
 	"github.com/bravo68web/atrium/internal/service"
@@ -58,20 +59,6 @@ func ParseTemplates(templateFS embed.FS, overlayDir string) (*template.Template,
 	defer telemetry.Step("controller.ParseTemplates")()
 	funcMap := template.FuncMap{
 		"split": strings.Split,
-		"scopeLabel": func(scope string) string {
-			switch scope {
-			case "openid":
-				return "Sign you in"
-			case "profile":
-				return "Read your profile"
-			case "email":
-				return "Read your email address"
-			case "offline_access":
-				return "Stay signed in"
-			default:
-				return scope
-			}
-		},
 	}
 	tmpl, err := template.New("").Funcs(funcMap).ParseFS(templateFS, "internal/templates/*.html")
 	if err != nil {
@@ -156,6 +143,21 @@ func (c *WebController) renderPage(w http.ResponseWriter, r *http.Request, page,
 	}
 	if page == "login.html" {
 		heading = c.theme.LoginTitle()
+		first := c != nil && c.cfg != nil && c.cfg.Security.IdentifierFirst
+		if _, ok := extra["IdentifierFirst"]; !ok {
+			extra["IdentifierFirst"] = first
+		}
+		if _, ok := extra["AskPassword"]; !ok {
+			extra["AskPassword"] = !first
+		}
+		if c.cfg != nil && c.cfg.Security.DisablePasswords {
+			extra["AskPassword"] = false
+			extra["Passwordless"] = true
+			extra["PasswordlessMode"] = c.cfg.Security.PasswordlessMode
+			if extra["PasswordlessMode"] == "" {
+				extra["PasswordlessMode"] = "otp"
+			}
+		}
 	}
 	data := oauthTemplateData(params, extra)
 	clientName := ""
@@ -172,7 +174,9 @@ func (c *WebController) renderPage(w http.ResponseWriter, r *http.Request, page,
 			q.Set(k, v)
 		}
 	}
-	data["OAuthQuery"] = q.Encode()
+	// Already encoded. Mark it safe so href="...?{{.OAuthQuery}}" does not
+	// percent-encode "&" and "=" a second time and drop client_id.
+	data["OAuthQuery"] = template.URL(q.Encode())
 	if c.templates == nil {
 		http.Error(w, "template unavailable", http.StatusInternalServerError)
 		return
@@ -193,6 +197,12 @@ func (c *WebController) getSession(r *http.Request) *oauth.Session {
 
 func (c *WebController) redirectAfterLogin(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	defer telemetry.Step("controller.WebController.redirectAfterLogin")()
+	// prompt=login forced a fresh sign-in. Leaving it on the authorize URL
+	// sends the browser back to /login.
+	if params == nil {
+		params = map[string]string{}
+	}
+	params["prompt"] = stripPromptValue(params["prompt"], "login")
 	next := SafeNext(params["next"])
 	if isLocalURL(next) {
 		http.Redirect(w, r, next, http.StatusFound)
@@ -446,10 +456,26 @@ func (c *WebController) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		rejectCSRF(w)
 		return
 	}
-	username := r.FormValue("username")
+	username := strings.TrimSpace(r.FormValue("username"))
 	password := r.FormValue("password")
 	params := extractOAuthParamsFromForm(r)
 	if !c.botOK(w, r, username) {
+		return
+	}
+
+	if c.cfg != nil && c.cfg.Security.DisablePasswords {
+		c.startPasswordless(w, r, username, params)
+		return
+	}
+
+	identifierFirst := c.cfg != nil && c.cfg.Security.IdentifierFirst
+	if identifierFirst && r.FormValue("login_step") != "password" {
+		c.continueFromIdentifier(w, r, username, params)
+		return
+	}
+
+	if existing, lookupErr := c.userSvc.FindByLogin(username); lookupErr == nil && existing.NeedsMigration() {
+		c.beginMigration(w, r, existing, params)
 		return
 	}
 
@@ -458,12 +484,349 @@ func (c *WebController) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		if existing, lookupErr := c.userSvc.FindByLogin(username); lookupErr == nil && c.account != nil {
 			c.account.Record(existing, r, false, false)
 		}
+		params["login_hint"] = username
 		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
-			"Error": "Invalid credentials",
+			"Error":       "Invalid credentials",
+			"LoginHint":   username,
+			"AskPassword": true,
 		})
 		return
 	}
 
+	c.finishLogin(w, r, user, params)
+}
+
+// continueFromIdentifier runs after the email step. A pending account with
+// no password goes straight to the email code. Everyone else is asked for
+// a password, including an unknown identifier, so the first screen does
+// not reveal which accounts exist.
+func (c *WebController) continueFromIdentifier(w http.ResponseWriter, r *http.Request, username string, params map[string]string) {
+	defer telemetry.Step("controller.WebController.continueFromIdentifier")()
+	if username == "" {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error":       "Enter your email.",
+			"AskPassword": false,
+		})
+		return
+	}
+	params["login_hint"] = username
+	if existing, err := c.userSvc.FindByLogin(username); err == nil && existing.NeedsMigration() {
+		c.beginMigration(w, r, existing, params)
+		return
+	}
+	c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+		"Error":       "",
+		"LoginHint":   username,
+		"AskPassword": true,
+	})
+}
+
+func (c *WebController) startPasswordless(w http.ResponseWriter, r *http.Request, username string, params map[string]string) {
+	defer telemetry.Step("controller.WebController.startPasswordless")()
+	mode := "otp"
+	if c.cfg != nil && c.cfg.Security.PasswordlessMode != "" {
+		mode = c.cfg.Security.PasswordlessMode
+	}
+	if username == "" {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": "Enter your email.",
+		})
+		return
+	}
+	params["login_hint"] = username
+	user, err := c.userSvc.FindByLogin(username)
+	canSend := err == nil && user != nil && !user.Disabled && strings.TrimSpace(user.Email) != "" && c.account != nil
+	if canSend {
+		var sendErr error
+		if mode == "link" {
+			sendErr = c.account.SendLoginLink(user, c.account.RequestIP(r), paramsQuery(params))
+		} else {
+			sendErr = c.account.SendLoginOTP(user, c.account.RequestIP(r))
+		}
+		if sendErr != nil {
+			msg := "We could not send the sign-in email. Try again."
+			if errors.Is(sendErr, service.ErrRateLimited) {
+				msg = "Too many codes. Try again later."
+			}
+			if errors.Is(sendErr, mailer.ErrDisabled) {
+				msg = "Sign-in email is not configured on this server."
+			}
+			c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+				"Error":     msg,
+				"LoginHint": username,
+			})
+			return
+		}
+	}
+	if mode == "link" {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error":     "",
+			"Status":    "If an account matches, a sign-in link is on its way.",
+			"LoginHint": username,
+		})
+		return
+	}
+	http.Redirect(w, r, "/login/otp?"+paramsQuery(params), http.StatusFound)
+}
+
+func (c *WebController) HandleLoginOTPPage(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleLoginOTPPage")()
+	params := extractOAuthParams(r)
+	c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+		"Error":     "",
+		"LoginHint": params["login_hint"],
+	})
+}
+
+func (c *WebController) HandleLoginOTP(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleLoginOTP")()
+	_ = r.ParseForm()
+	if !csrfOK(r) {
+		rejectCSRF(w)
+		return
+	}
+	params := extractOAuthParamsFromForm(r)
+	username := strings.TrimSpace(r.FormValue("username"))
+	if username == "" {
+		username = params["login_hint"]
+	}
+	user, err := c.userSvc.FindByLogin(username)
+	if err != nil || user == nil || user.Disabled || c.account == nil {
+		c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     "That code is not valid.",
+			"LoginHint": username,
+		})
+		return
+	}
+	if err := c.account.ConsumeLoginOTP(user.ID, r.FormValue("otp")); err != nil {
+		msg := "That code is not valid."
+		if errors.Is(err, service.ErrRateLimited) {
+			msg = "Too many attempts. Try again later."
+		}
+		c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     msg,
+			"LoginHint": username,
+		})
+		return
+	}
+	c.finishLogin(w, r, user, params)
+}
+
+func (c *WebController) HandleLoginOTPResend(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleLoginOTPResend")()
+	_ = r.ParseForm()
+	if !csrfOK(r) {
+		rejectCSRF(w)
+		return
+	}
+	params := extractOAuthParamsFromForm(r)
+	username := strings.TrimSpace(r.FormValue("username"))
+	user, err := c.userSvc.FindByLogin(username)
+	if err != nil || user == nil || user.Disabled || c.account == nil {
+		c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     "We could not send a new code.",
+			"LoginHint": username,
+		})
+		return
+	}
+	if err := c.account.SendLoginOTP(user, c.account.RequestIP(r)); err != nil {
+		msg := "We could not send a new code."
+		if errors.Is(err, service.ErrRateLimited) {
+			msg = "Too many codes. Try again later."
+		}
+		c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     msg,
+			"LoginHint": username,
+		})
+		return
+	}
+	c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+		"Error":     "",
+		"Notice":    "We sent a new code.",
+		"LoginHint": username,
+	})
+}
+
+func (c *WebController) HandleLoginLink(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleLoginLink")()
+	params := extractOAuthParams(r)
+	if c.account == nil {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": "That sign-in link is not valid.",
+		})
+		return
+	}
+	userID, err := c.account.ConsumeLoginLink(r.URL.Query().Get("token"))
+	if err != nil {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": "That sign-in link is not valid.",
+		})
+		return
+	}
+	user, err := c.userSvc.GetUser(userID)
+	if err != nil || user == nil || user.Disabled {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": "That sign-in link is not valid.",
+		})
+		return
+	}
+	c.finishLogin(w, r, user, params)
+}
+
+func (c *WebController) beginMigration(w http.ResponseWriter, r *http.Request, user *models.User, params map[string]string) {
+	defer telemetry.Step("controller.WebController.beginMigration")()
+	if c.account == nil {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": "We could not send the sign-in code. Try again.",
+		})
+		return
+	}
+	if err := c.account.SendMigrationOTP(user, c.account.RequestIP(r)); err != nil {
+		msg := "We could not send the sign-in code. Try again."
+		if errors.Is(err, service.ErrRateLimited) {
+			msg = "Too many codes. Try again later."
+		}
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error":     msg,
+			"LoginHint": user.Username,
+		})
+		return
+	}
+	params["login_hint"] = user.Username
+	http.Redirect(w, r, "/login/migrate?"+paramsQuery(params), http.StatusFound)
+}
+
+func (c *WebController) HandleMigrateOTPPage(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleMigrateOTPPage")()
+	params := extractOAuthParams(r)
+	c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+		"Error":     "",
+		"LoginHint": params["login_hint"],
+	})
+}
+
+func (c *WebController) HandleMigrateOTP(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleMigrateOTP")()
+	_ = r.ParseForm()
+	if !csrfOK(r) {
+		rejectCSRF(w)
+		return
+	}
+	params := extractOAuthParamsFromForm(r)
+	username := r.FormValue("username")
+	if username == "" {
+		username = params["login_hint"]
+	}
+	user, err := c.userSvc.FindByLogin(username)
+	if err != nil || !user.NeedsMigration() {
+		c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     "That code is not valid.",
+			"LoginHint": username,
+		})
+		return
+	}
+	if err := c.account.ConsumeMigrationOTP(user.ID, r.FormValue("otp")); err != nil {
+		msg := "That code is not valid."
+		if errors.Is(err, service.ErrRateLimited) {
+			msg = "Too many attempts. Try again later."
+		}
+		c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     msg,
+			"LoginHint": username,
+		})
+		return
+	}
+	if c.oauthHandler != nil {
+		c.oauthHandler.SetPasswordResetSession(w, r, user.ID, user.Username)
+	}
+	http.Redirect(w, r, "/login/migrate/password?"+paramsQuery(params), http.StatusFound)
+}
+
+func (c *WebController) HandleMigrateResend(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleMigrateResend")()
+	_ = r.ParseForm()
+	if !csrfOK(r) {
+		rejectCSRF(w)
+		return
+	}
+	params := extractOAuthParamsFromForm(r)
+	username := r.FormValue("username")
+	user, err := c.userSvc.FindByLogin(username)
+	if err != nil || user == nil || !user.NeedsMigration() || c.account == nil {
+		c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     "We could not send a new code.",
+			"LoginHint": username,
+		})
+		return
+	}
+	if err := c.account.SendMigrationOTP(user, c.account.RequestIP(r)); err != nil {
+		c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     "We could not send a new code.",
+			"LoginHint": username,
+		})
+		return
+	}
+	c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+		"Error":     "",
+		"Notice":    "We sent a new code.",
+		"LoginHint": username,
+	})
+}
+
+func (c *WebController) HandleMigratePasswordPage(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleMigratePasswordPage")()
+	params := extractOAuthParams(r)
+	session := c.getSession(r)
+	if session == nil || !session.PasswordPending {
+		http.Redirect(w, r, "/login?"+paramsQuery(params), http.StatusFound)
+		return
+	}
+	c.renderPage(w, r, "login_migrate_password.html", "Choose a password", "Choose a password", params, map[string]any{
+		"Error": "",
+	})
+}
+
+func (c *WebController) HandleMigratePassword(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleMigratePassword")()
+	_ = r.ParseForm()
+	if !csrfOK(r) {
+		rejectCSRF(w)
+		return
+	}
+	params := extractOAuthParamsFromForm(r)
+	session := c.getSession(r)
+	if session == nil || !session.PasswordPending {
+		http.Redirect(w, r, "/login?"+paramsQuery(params), http.StatusFound)
+		return
+	}
+	password := r.FormValue("password")
+	if password != r.FormValue("password_confirm") {
+		c.renderPage(w, r, "login_migrate_password.html", "Choose a password", "Choose a password", params, map[string]any{
+			"Error": "Those passwords do not match.",
+		})
+		return
+	}
+	if err := c.userSvc.SetPassword(session.UserID, password); err != nil {
+		msg := "Choose a different password."
+		var pe *service.PasswordError
+		if errors.As(err, &pe) {
+			msg = pe.Error()
+		}
+		c.renderPage(w, r, "login_migrate_password.html", "Choose a password", "Choose a password", params, map[string]any{
+			"Error": msg,
+		})
+		return
+	}
+	user, err := c.userSvc.GetUser(session.UserID)
+	if err != nil {
+		c.renderPage(w, r, "login_migrate_password.html", "Choose a password", "Choose a password", params, map[string]any{
+			"Error": "Choose a different password.",
+		})
+		return
+	}
+	if c.oauthHandler != nil {
+		c.oauthHandler.RevokeRequestSession(r)
+	}
 	c.finishLogin(w, r, user, params)
 }
 
@@ -784,25 +1147,25 @@ func (c *WebController) HandleOrgSelectPage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	params := c.oauthParams(r, false)
-	needs, err := c.oauthHandler.NeedsOrgChoice(params["client_id"], session.UserID, params["organization"])
+	screen, err := c.oauthHandler.OrgScreen(params["client_id"], session.UserID, params["organization"], params["prompt"])
 	if err != nil {
-		c.renderOrganization(w, r, params, session.Username, nil, "Could not load organizations")
+		c.renderOrganization(w, r, params, session.Username, nil, "Could not load organizations", "", false)
 		return
 	}
-	if !needs {
+	if !screen.Show {
 		http.Redirect(w, r, c.buildAuthorizeURL(params), http.StatusFound)
 		return
 	}
 	orgs, err := c.oauthHandler.UserOrgs(session.UserID)
 	if err != nil {
-		c.renderOrganization(w, r, params, session.Username, nil, "Could not load organizations")
+		c.renderOrganization(w, r, params, session.Username, nil, "Could not load organizations", "", false)
 		return
 	}
-	if len(orgs) < 2 {
-		http.Redirect(w, r, c.buildAuthorizeURL(params), http.StatusFound)
-		return
+	selected := ""
+	if len(orgs) == 1 {
+		selected = orgs[0].ID
 	}
-	c.renderOrganization(w, r, params, session.Username, orgs, "")
+	c.renderOrganization(w, r, params, session.Username, orgs, "", selected, screen.Empty || len(orgs) == 0)
 }
 
 func (c *WebController) HandleOrgSelect(w http.ResponseWriter, r *http.Request) {
@@ -818,12 +1181,24 @@ func (c *WebController) HandleOrgSelect(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	params := extractOAuthParamsFromForm(r)
-	chosen := postedOrganization(r)
+	action := strings.TrimSpace(r.FormValue("action"))
+	if action == "" {
+		action = "continue"
+	}
 	orgs, err := c.oauthHandler.UserOrgs(session.UserID)
-	if err != nil {
-		c.renderOrganization(w, r, params, session.Username, orgs, "Could not load organizations")
+	if action == "cancel" || action == "deny" {
+		description := service.OrgCancelDescription
+		if err == nil && len(orgs) == 0 {
+			description = service.OrgEmptyDescription
+		}
+		c.redirectAccessDenied(w, r, params, description)
 		return
 	}
+	if err != nil {
+		c.renderOrganization(w, r, params, session.Username, orgs, "Could not load organizations", "", false)
+		return
+	}
+	chosen := postedOrganization(r)
 	var match *models.Organization
 	for _, org := range orgs {
 		if org.Slug == chosen || org.ID == chosen {
@@ -832,23 +1207,64 @@ func (c *WebController) HandleOrgSelect(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if match == nil {
-		c.renderOrganization(w, r, params, session.Username, orgs, "Choose an organization you belong to")
+		selected := ""
+		if len(orgs) == 1 {
+			selected = orgs[0].ID
+		}
+		c.renderOrganization(w, r, params, session.Username, orgs, "Choose an organization you belong to", selected, len(orgs) == 0)
 		return
 	}
-	params["organization"] = match.Slug
+	params["organization"] = match.ID
+	// The selector was shown. Drop select_account so authorize does not show it again.
+	params["prompt"] = stripPromptValue(params["prompt"], "select_account")
 	http.Redirect(w, r, c.buildAuthorizeURL(params), http.StatusFound)
 }
 
-func (c *WebController) renderOrganization(w http.ResponseWriter, r *http.Request, params map[string]string, username string, orgs []*models.Organization, message string) {
+func (c *WebController) renderOrganization(w http.ResponseWriter, r *http.Request, params map[string]string, username string, orgs []*models.Organization, message, selectedID string, showEmpty bool) {
 	defer telemetry.Step("controller.WebController.renderOrganization")()
 	if orgs == nil {
 		orgs = []*models.Organization{}
 	}
 	c.renderPage(w, r, "organization.html", "Organization", "Choose an organization", params, map[string]any{
-		"Username": username,
-		"Orgs":     orgs,
-		"Error":    message,
+		"Username":     username,
+		"Orgs":         orgs,
+		"Error":        message,
+		"SelectedID":   selectedID,
+		"Empty":        showEmpty,
+		"Single":       !showEmpty && len(orgs) == 1,
+		"EmptyMessage": service.OrgEmptyDescription,
+		"EmptyHelp":    service.OrgEmptyHelp,
 	})
+}
+
+func (c *WebController) redirectAccessDenied(w http.ResponseWriter, r *http.Request, params map[string]string, description string) {
+	defer telemetry.Step("controller.WebController.redirectAccessDenied")()
+	redirectURI := params["redirect_uri"]
+	state := params["state"]
+	if c.oauthHandler != nil && oauth.IsOutOfBandRedirect(redirectURI) && isValidRedirectURI(redirectURI, c.clientRedirects(params["client_id"])) {
+		c.oauthHandler.RenderOutOfBand(w, params["client_id"], "", state, "access_denied", description)
+		return
+	}
+	if isValidRedirectURI(redirectURI, c.clientRedirects(params["client_id"])) {
+		query := url.Values{}
+		query.Set("error", "access_denied")
+		query.Set("error_description", description)
+		if state != "" {
+			query.Set("state", state)
+		}
+		errorURL := redirectURI
+		if strings.Contains(errorURL, "?") {
+			errorURL += "&"
+		} else {
+			errorURL += "?"
+		}
+		errorURL += query.Encode()
+		if isValidRedirectURL(errorURL) {
+			http.Redirect(w, r, errorURL, http.StatusFound)
+			return
+		}
+	}
+	http.Error(w, "Invalid redirect_uri", http.StatusBadRequest)
 }
 
 // postedOrganization returns the last non-empty organization value.
@@ -915,9 +1331,16 @@ func (c *WebController) HandleConsentPage(w http.ResponseWriter, r *http.Request
 	if id := params["requested_actor"]; id != "" && c.oauthHandler != nil {
 		actorName = c.oauthHandler.ClientName(id)
 	}
+	fields := strings.Fields(params["scope"])
+	var scopes []service.ConsentScope
+	if c.oauthHandler != nil {
+		scopes = c.oauthHandler.PresentScopes(params["client_id"], fields)
+	} else {
+		scopes = service.PresentConsentScopes(fields, nil, nil)
+	}
 	c.renderPage(w, r, "consent.html", "Authorize", "Authorize Access", params, map[string]any{
 		"Username":  session.Username,
-		"Scopes":    strings.Split(params["scope"], " "),
+		"Scopes":    scopes,
 		"ActorName": actorName,
 	})
 }
@@ -979,13 +1402,24 @@ func (c *WebController) HandleConsent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Consent approved → persist consent
+	// Only the scopes the user accepted are stored and sent back to authorize.
 	clientID := params["client_id"]
-	scope := params["scope"]
-	if clientID != "" && scope != "" {
-		scopes := strings.Split(scope, " ")
-		_ = c.oauthHandler.SaveConsent(session.UserID, clientID, scopes)
+	requested := strings.Fields(params["scope"])
+	var granted []string
+	mark := false
+	if c.oauthHandler != nil {
+		granted, mark = c.oauthHandler.ChooseScopes(clientID, requested, r.PostForm["optional_scope"])
+	} else {
+		granted = service.GrantScopes(requested, r.PostForm["optional_scope"], nil)
 	}
+	if c.oauthHandler != nil && clientID != "" && len(requested) > 0 {
+		saved := append([]string{}, granted...)
+		if mark {
+			saved = service.WithScopeConsent(saved)
+		}
+		_ = c.oauthHandler.SaveConsent(session.UserID, clientID, saved)
+	}
+	params["scope"] = strings.Join(granted, " ")
 	if params["requested_actor"] != "" {
 		c.oauthHandler.GrantActorConsent(session.ID, clientID, params["requested_actor"])
 	}

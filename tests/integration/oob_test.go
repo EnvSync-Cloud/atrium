@@ -20,21 +20,7 @@ func TestOutOfBandAuthorizationCode(t *testing.T) {
 	createUser(t, ts.URL, token)
 
 	regBody := `{"client_name":"CLI","redirect_uris":["urn:ietf:wg:oauth:2.0:oob"],"grant_types":["authorization_code"],"scope":"openid","token_endpoint_auth_method":"none"}`
-	reg, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(regBody))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var client struct {
-		ID string `json:"client_id"`
-	}
-	rawReg, _ := io.ReadAll(reg.Body)
-	_ = reg.Body.Close()
-	if reg.StatusCode != http.StatusCreated {
-		t.Fatalf("register %d %s", reg.StatusCode, rawReg)
-	}
-	if err := json.Unmarshal(rawReg, &client); err != nil {
-		t.Fatal(err)
-	}
+	client := registerClient(t, ts.URL, regBody)
 
 	verifier, err := crypto.GenerateCodeVerifier()
 	if err != nil {
@@ -111,17 +97,7 @@ func TestOutOfBandAuthorizationCode(t *testing.T) {
 		t.Fatalf("deny %d %s", denied.StatusCode, denied.Body)
 	}
 
-	other, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"Web","redirect_uris":["https://example.com/cb"],"grant_types":["authorization_code"],"scope":"openid","token_endpoint_auth_method":"none"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var web struct {
-		ID string `json:"client_id"`
-	}
-	if err := json.NewDecoder(other.Body).Decode(&web); err != nil {
-		t.Fatal(err)
-	}
-	_ = other.Body.Close()
+	web := registerClient(t, ts.URL, `{"client_name":"Web","redirect_uris":["https://example.com/cb"],"grant_types":["authorization_code"],"scope":"openid","token_endpoint_auth_method":"none"}`)
 	bad, err := browser.Get(ts.URL + "/oauth/authorize?" + authorizeQuery(web.ID, "urn:ietf:wg:oauth:2.0:oob", challenge, "S256"))
 	if err != nil {
 		t.Fatal(err)

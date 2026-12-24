@@ -1,16 +1,36 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"testing"
 	"time"
 
+	"github.com/bravo68web/atrium/internal/dcrpolicy"
 	"gopkg.in/yaml.v3"
 )
+
+// TestDataKey is a fixed 32-byte key used when tests omit security.data_key.
+const TestDataKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+
+// DecodeDataKey reads security.data_key. It is 32 bytes of standard base64.
+func DecodeDataKey(encoded string) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil || len(raw) != 32 {
+		return nil, fmt.Errorf("security.data_key must be 32 bytes, standard base64")
+	}
+	return raw, nil
+}
+
+func testingDataKey(cfg *Config) bool {
+	return cfg != nil && strings.TrimSpace(cfg.Security.DataKey) == "" && testing.Testing()
+}
 
 type Config struct {
 	Server       ServerConfig       `yaml:"server"`
@@ -34,6 +54,16 @@ type Config struct {
 	AAuth        AAuthConfig        `yaml:"aauth"`
 	XAA          XAAConfig          `yaml:"xaa"`
 	Debug        DebugConfig        `yaml:"debug"`
+	Dashboard    DashboardConfig    `yaml:"dashboard"`
+	// File is the path Load read. The dashboard writes this file. It is not a YAML key.
+	File string `yaml:"-"`
+}
+
+// DashboardConfig is the operator console. Enabled stays false unless set,
+// so a default server does not mount /dashboard.
+type DashboardConfig struct {
+	Enabled         bool          `yaml:"enabled"`
+	SessionLifetime time.Duration `yaml:"session_lifetime"`
 }
 
 // DebugConfig turns on developer-only routes. UI is the auth-page preview.
@@ -133,12 +163,16 @@ type SecurityConfig struct {
 	RequirePKCE               bool                `yaml:"require_pkce"`
 	AllowPlainPKCE            bool                `yaml:"allow_plain_pkce"`
 	AccessTokenFormat         string              `yaml:"access_token_format"`
+	DataKey                   string              `yaml:"data_key"`
 	Issuer                    string              `yaml:"issuer"`
 	HashAlgo                  string              `yaml:"hash_algo"`
 	SessionLifetime           time.Duration       `yaml:"session_lifetime"`
 	ResetTokenLifetime        time.Duration       `yaml:"reset_token_lifetime"`
 	TrustedProxies            []string            `yaml:"trusted_proxies"`
 	LoginIdentifier           string              `yaml:"login_identifier"`
+	IdentifierFirst           bool                `yaml:"identifier_first"`
+	DisablePasswords          bool                `yaml:"disable_passwords"`
+	PasswordlessMode          string              `yaml:"passwordless_mode"`
 	DisableRegistration       bool                `yaml:"disable_registration"`
 	DisableSocialRegistration bool                `yaml:"disable_social_registration"`
 	AllowInsecureFetch        bool                `yaml:"allow_insecure_fetch"`
@@ -198,7 +232,7 @@ type BrandingConfig struct {
 	Templates          string `yaml:"templates"`
 }
 
-// SocialProvider is one upstream OAuth app. Type is google, github, facebook, oidc, or oauth2.
+// SocialProvider is one upstream OAuth app. Type is google, github, gitlab, facebook, oidc, or oauth2.
 type SocialProvider struct {
 	ID                    string   `yaml:"id"`
 	Type                  string   `yaml:"type"`
@@ -261,6 +295,13 @@ type ClaimMapping struct {
 type RegistrationConfig struct {
 	DCREnabled  bool `yaml:"dcr_enabled"`
 	CIMDEnabled bool `yaml:"cimd_enabled"`
+	// DCRRedirectAllowlist is the exact public https callbacks dynamic registration may use.
+	// Loopback http and https are allowed without an entry. Empty means loopback only.
+	DCRRedirectAllowlist []string `yaml:"dcr_redirect_allowlist"`
+	// DCRRateLimitMax is the number of registration attempts allowed per address in one window.
+	DCRRateLimitMax int `yaml:"dcr_rate_limit_max"`
+	// DCRRateLimitWindowMS is that window in milliseconds. It is not a Go duration.
+	DCRRateLimitWindowMS int `yaml:"dcr_rate_limit_window_ms"`
 }
 
 type DPoPConfig struct {
@@ -291,17 +332,26 @@ type RabbitMQConfig struct {
 	Queue    string `yaml:"queue"`
 }
 
+// OptionalScopeConfig is one admin-defined consent checkbox.
+// Name is the scope string. Label is the checkbox text. Description is optional.
+type OptionalScopeConfig struct {
+	Name        string `yaml:"name"`
+	Label       string `yaml:"label"`
+	Description string `yaml:"description,omitempty"`
+}
+
 type OIDCConfig struct {
-	Issuer               string         `yaml:"issuer"`
-	SigningKey           string         `yaml:"signing_key"`
-	SupportedScopes      []string       `yaml:"supported_scopes"`
-	SupportedClaims      []string       `yaml:"supported_claims"`
-	SupportedGrantTypes  []string       `yaml:"supported_grant_types"`
-	SupportedAuthMethods []string       `yaml:"supported_auth_methods"`
-	ClaimMappings        []ClaimMapping `yaml:"claim_mappings"`
-	KeyRotationInterval  time.Duration  `yaml:"key_rotation_interval"`
-	KeyRetain            time.Duration  `yaml:"key_retain"`
-	PairwiseSalt         string         `yaml:"pairwise_salt"`
+	Issuer               string                `yaml:"issuer"`
+	SigningKey           string                `yaml:"signing_key"`
+	SupportedScopes      []string              `yaml:"supported_scopes"`
+	OptionalScopes       []OptionalScopeConfig `yaml:"optional_scopes,omitempty"`
+	SupportedClaims      []string              `yaml:"supported_claims"`
+	SupportedGrantTypes  []string              `yaml:"supported_grant_types"`
+	SupportedAuthMethods []string              `yaml:"supported_auth_methods"`
+	ClaimMappings        []ClaimMapping        `yaml:"claim_mappings"`
+	KeyRotationInterval  time.Duration         `yaml:"key_rotation_interval"`
+	KeyRetain            time.Duration         `yaml:"key_retain"`
+	PairwiseSalt         string                `yaml:"pairwise_salt"`
 }
 
 func DefaultConfig() *Config {
@@ -380,9 +430,14 @@ func DefaultConfig() *Config {
 			Port:     587,
 			StartTLS: true,
 		},
-		Branding:     defaultBranding(),
-		Social:       SocialConfig{Providers: []SocialProvider{}},
-		Registration: RegistrationConfig{DCREnabled: true},
+		Branding: defaultBranding(),
+		Social:   SocialConfig{Providers: []SocialProvider{}},
+		Registration: RegistrationConfig{
+			DCREnabled:           true,
+			DCRRedirectAllowlist: []string{},
+			DCRRateLimitMax:      dcrpolicy.RateLimitMaxDefault,
+			DCRRateLimitWindowMS: dcrpolicy.RateLimitWindowMSDefault,
+		},
 		OIDC: OIDCConfig{
 			Issuer:    "http://localhost:8080",
 			KeyRetain: 48 * time.Hour,
@@ -403,6 +458,7 @@ func DefaultConfig() *Config {
 				"urn:ietf:params:oauth:grant-type:device_code",
 				"urn:openid:params:grant-type:ciba",
 				"urn:ietf:params:oauth:grant-type:token-exchange",
+				OpaqueToJWTGrant,
 			},
 			SupportedAuthMethods: []string{
 				"client_secret_basic",
@@ -436,36 +492,99 @@ func DefaultConfig() *Config {
 			IDPs:    []XAAIdentityProvider{},
 		},
 		Debug: DebugConfig{UI: false},
+		Dashboard: DashboardConfig{
+			Enabled:         false,
+			SessionLifetime: 8 * time.Hour,
+		},
 	}
 }
 
 func Load(path string) (*Config, error) {
-	cfg := DefaultConfig()
 	if path == "" {
+		cfg := DefaultConfig()
 		cfg.Normalize()
 		return cfg, nil
 	}
-
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
-
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	cfg, err := Parse(data)
+	if err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	cfg.File = path
+	return cfg, nil
+}
+
+// Parse decodes YAML into a config that already has the built-in defaults.
+// An empty buffer is the defaults. Validators that run at startup for branding,
+// social login, and platform settings run here too.
+func Parse(data []byte) (*Config, error) {
+	cfg := DefaultConfig()
+	if len(bytes.TrimSpace(data)) == 0 {
+		cfg.Normalize()
+		return cfg, nil
+	}
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
 	cfg.Normalize()
-	if err := ValidateBranding(cfg); err != nil {
+	if err := ValidateReady(cfg); err != nil {
 		return nil, err
+	}
+	return cfg, nil
+}
+
+// ValidateReady is the check a config file must pass before the process will serve.
+func ValidateReady(cfg *Config) error {
+	if err := ValidateBranding(cfg); err != nil {
+		return err
 	}
 	if err := ValidateSocial(cfg); err != nil {
-		return nil, err
+		return err
 	}
 	if err := ValidatePlatform(cfg); err != nil {
-		return nil, err
+		return err
 	}
+	if err := ValidatePush(cfg); err != nil {
+		return err
+	}
+	if err := ValidateAAuth(cfg); err != nil {
+		return err
+	}
+	if err := ValidateXAA(cfg); err != nil {
+		return err
+	}
+	if err := ValidateRegistration(cfg); err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.Security.DataKey) != "" {
+		if _, err := DecodeDataKey(cfg.Security.DataKey); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	return cfg, nil
+// ValidateRegistration checks the dynamic registration limits and allow-list.
+// An omitted file keeps the defaults. An explicit 0 does not.
+func ValidateRegistration(cfg *Config) error {
+	if cfg == nil {
+		return nil
+	}
+	max := cfg.Registration.DCRRateLimitMax
+	if max < 1 || max > dcrpolicy.RateLimitMaxCeiling {
+		return fmt.Errorf("registration.dcr_rate_limit_max must be between 1 and 10000")
+	}
+	window := cfg.Registration.DCRRateLimitWindowMS
+	if window < dcrpolicy.RateLimitWindowMSFloor || window > dcrpolicy.RateLimitWindowMSCeiling {
+		return fmt.Errorf("registration.dcr_rate_limit_window_ms must be between 1000 and 86400000")
+	}
+	if msg := dcrpolicy.AllowlistIssue(cfg.Registration.DCRRedirectAllowlist); msg != "" {
+		return fmt.Errorf("%s", msg)
+	}
+	return nil
 }
 
 func defaultBranding() BrandingConfig {
@@ -520,6 +639,10 @@ func (c *Config) Normalize() {
 	if c.Security.LoginIdentifier == "" {
 		c.Security.LoginIdentifier = "username"
 	}
+	c.Security.PasswordlessMode = strings.ToLower(strings.TrimSpace(c.Security.PasswordlessMode))
+	if c.Security.DisablePasswords && c.Security.PasswordlessMode == "" {
+		c.Security.PasswordlessMode = "otp"
+	}
 	c.Notify.Type = strings.ToLower(strings.TrimSpace(c.Notify.Type))
 	if c.Notify.Type == "" {
 		c.Notify.Type = "memory"
@@ -549,6 +672,9 @@ func (c *Config) Normalize() {
 	if c.Push.GracePeriodSeconds <= 0 {
 		c.Push.GracePeriodSeconds = 300
 	}
+	if c.Dashboard.SessionLifetime <= 0 {
+		c.Dashboard.SessionLifetime = 8 * time.Hour
+	}
 
 	fallback := strings.TrimRight(strings.TrimSpace(c.Security.Issuer), "/")
 	c.AAuth.APIssuer = aauthIssuer(c.AAuth.APIssuer, fallback)
@@ -560,6 +686,29 @@ func (c *Config) Normalize() {
 		c.AAuth.ResourceMode = "as"
 	}
 	c.normalizeXAA()
+	c.normalizeOptionalScopes()
+}
+
+func (c *Config) normalizeOptionalScopes() {
+	if c == nil || len(c.OIDC.OptionalScopes) == 0 {
+		return
+	}
+	out := make([]OptionalScopeConfig, 0, len(c.OIDC.OptionalScopes))
+	seen := map[string]struct{}{}
+	for _, item := range c.OIDC.OptionalScopes {
+		item.Name = strings.TrimSpace(item.Name)
+		item.Label = strings.TrimSpace(item.Label)
+		item.Description = strings.TrimSpace(item.Description)
+		if item.Name == "" {
+			continue
+		}
+		if _, ok := seen[item.Name]; ok {
+			continue
+		}
+		seen[item.Name] = struct{}{}
+		out = append(out, item)
+	}
+	c.OIDC.OptionalScopes = out
 }
 
 // ValidatePush checks the interaction floor when push devices are on.
@@ -749,7 +898,7 @@ func checkBrandAssetRef(dir, name, field string) error {
 var socialIDPattern = regexp.MustCompile(`^[a-z0-9_-]+$`)
 
 var socialTypes = map[string]bool{
-	"google": true, "github": true, "facebook": true, "oidc": true, "oauth2": true,
+	"google": true, "github": true, "gitlab": true, "facebook": true, "oidc": true, "oauth2": true,
 }
 
 // ValidateSocial checks provider ids, types, and the endpoints an enabled app needs.
@@ -796,7 +945,7 @@ func ValidateSocial(cfg *Config) error {
 
 var reservedClaims = map[string]bool{
 	"iss": true, "sub": true, "aud": true, "exp": true, "iat": true, "nbf": true,
-	"nonce": true, "sid": true, "auth_time": true, "org_id": true, "org_slug": true,
+	"nonce": true, "sid": true, "auth_time": true, "org_id": true, "org_slug": true, "org_role": true,
 }
 
 var claimSources = map[string]bool{
@@ -818,10 +967,26 @@ func ValidatePlatform(cfg *Config) error {
 	default:
 		return fmt.Errorf("security.access_token_format must be opaque or jwt")
 	}
+	if testingDataKey(cfg) {
+		cfg.Security.DataKey = TestDataKey
+	}
+	if _, err := DecodeDataKey(cfg.Security.DataKey); err != nil {
+		return err
+	}
 	switch cfg.Security.LoginIdentifier {
 	case "", "username", "email":
 	default:
 		return fmt.Errorf("security.login_identifier must be username or email")
+	}
+	switch cfg.Security.PasswordlessMode {
+	case "", "otp", "link":
+	default:
+		return fmt.Errorf("security.passwordless_mode must be otp or link")
+	}
+	if cfg.Security.DisablePasswords {
+		if !cfg.SMTP.Enabled || strings.TrimSpace(cfg.SMTP.Host) == "" || strings.TrimSpace(cfg.SMTP.From) == "" {
+			return fmt.Errorf("smtp.enabled, smtp.host, and smtp.from are required when security.disable_passwords is true")
+		}
 	}
 	bot := cfg.Security.BotProtection.Provider
 	switch bot {
@@ -889,6 +1054,7 @@ func ValidatePlatform(cfg *Config) error {
 		case claimSources[src]:
 		case strings.HasPrefix(src, "const:"):
 		case strings.HasPrefix(src, "attr.") && len(src) > len("attr."):
+		case strings.HasPrefix(src, "user.") && len(src) > len("user."):
 		default:
 			return fmt.Errorf("oidc claim %q has unknown source %q", m.Claim, src)
 		}

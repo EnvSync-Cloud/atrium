@@ -43,19 +43,21 @@ type BackupDocument struct {
 
 // BackupUser keeps the account id so a restore does not mint a new one.
 type BackupUser struct {
-	ID            string            `json:"id"`
-	Username      string            `json:"username"`
-	Email         string            `json:"email,omitempty"`
-	EmailVerified bool              `json:"email_verified,omitempty"`
-	PasswordHash  string            `json:"password_hash"`
-	GivenName     string            `json:"given_name,omitempty"`
-	FamilyName    string            `json:"family_name,omitempty"`
-	PhoneNumber   string            `json:"phone_number,omitempty"`
-	Disabled      bool              `json:"disabled,omitempty"`
-	TOTPSecret    string            `json:"totp_secret,omitempty"`
-	Attributes    map[string]string `json:"attributes,omitempty"`
-	Orgs          []string          `json:"orgs,omitempty"`
-	CreatedAt     time.Time         `json:"created_at,omitempty"`
+	ID               string            `json:"id"`
+	Username         string            `json:"username"`
+	Email            string            `json:"email,omitempty"`
+	EmailVerified    bool              `json:"email_verified,omitempty"`
+	PasswordHash     string            `json:"password_hash"`
+	GivenName        string            `json:"given_name,omitempty"`
+	FamilyName       string            `json:"family_name,omitempty"`
+	PhoneNumber      string            `json:"phone_number,omitempty"`
+	Disabled         bool              `json:"disabled,omitempty"`
+	MigrationPending bool              `json:"migration_pending,omitempty"`
+	TOTPSecret       string            `json:"totp_secret,omitempty"`
+	Attributes       map[string]string `json:"attributes,omitempty"`
+	UserMetadata     map[string]string `json:"user_metadata,omitempty"`
+	Orgs             []string          `json:"orgs,omitempty"`
+	CreatedAt        time.Time         `json:"created_at,omitempty"`
 }
 
 type BackupOrg struct {
@@ -269,7 +271,7 @@ func (b *Backup) Restore(doc BackupDocument, dry, force bool) (RestoreResult, er
 			}
 		}
 		for _, client := range doc.Clients {
-			if err := upsertClient(q, client); err != nil {
+			if err := b.upsertClient(q, client); err != nil {
 				return err
 			}
 		}
@@ -360,7 +362,9 @@ func (b *Backup) exportUsers() ([]BackupUser, error) {
 			EmailVerified: user.EmailVerified, PasswordHash: user.PasswordHash,
 			GivenName: user.GivenName, FamilyName: user.FamilyName,
 			PhoneNumber: user.PhoneNumber, Disabled: user.Disabled,
-			Attributes: user.Attributes, CreatedAt: user.CreatedAt,
+			MigrationPending: user.MigrationPending,
+			Attributes:       user.Attributes, UserMetadata: user.UserMetadata,
+			CreatedAt: user.CreatedAt,
 		}
 		if enabled {
 			item.TOTPSecret = secret
@@ -550,8 +554,11 @@ func validateBackup(doc BackupDocument) error {
 		if strings.TrimSpace(row.ID) == "" || strings.TrimSpace(row.Username) == "" {
 			return fmt.Errorf("users[%d] needs an id and a username", i)
 		}
-		if strings.TrimSpace(row.PasswordHash) == "" {
+		if strings.TrimSpace(row.PasswordHash) == "" && !row.MigrationPending {
 			return fmt.Errorf("users[%d] needs a password_hash", i)
+		}
+		if strings.TrimSpace(row.PasswordHash) != "" && row.MigrationPending {
+			return fmt.Errorf("users[%d] migration_pending cannot include a password_hash", i)
 		}
 		if users[row.ID] {
 			return fmt.Errorf("users[%d] repeats id %s", i, row.ID)
@@ -656,11 +663,17 @@ func validSigningKey(row BackupSigningKey) error {
 }
 
 func upsertUser(q database.SQL, user BackupUser) error {
-	attrs := user.Attributes
-	if attrs == nil {
-		attrs = map[string]string{}
+	if err := CheckMetadata(user.Attributes); err != nil {
+		return err
 	}
-	raw, err := json.Marshal(attrs)
+	if err := CheckMetadata(user.UserMetadata); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(metadataOrEmpty(user.Attributes))
+	if err != nil {
+		return err
+	}
+	rawMeta, err := json.Marshal(metadataOrEmpty(user.UserMetadata))
 	if err != nil {
 		return err
 	}
@@ -669,16 +682,27 @@ func upsertUser(q database.SQL, user BackupUser) error {
 		created = time.Now().UTC()
 	}
 	_, err = q.Exec(`INSERT INTO users (id, username, password_hash, email, phone_number, created_at,
-		email_verified, disabled, given_name, family_name, attributes, mfa_enabled, mfa_secret)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		email_verified, disabled, given_name, family_name, attributes, user_metadata, mfa_enabled, mfa_secret,
+		migration_pending)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET username = excluded.username, password_hash = excluded.password_hash,
 		email = excluded.email, phone_number = excluded.phone_number, email_verified = excluded.email_verified,
 		disabled = excluded.disabled, given_name = excluded.given_name, family_name = excluded.family_name,
-		attributes = excluded.attributes, mfa_enabled = excluded.mfa_enabled, mfa_secret = excluded.mfa_secret`,
+		attributes = excluded.attributes, user_metadata = excluded.user_metadata,
+		mfa_enabled = excluded.mfa_enabled, mfa_secret = excluded.mfa_secret,
+		migration_pending = excluded.migration_pending`,
 		user.ID, user.Username, user.PasswordHash, user.Email, user.PhoneNumber, created,
-		bit(user.EmailVerified), bit(user.Disabled), user.GivenName, user.FamilyName, string(raw),
-		bit(user.TOTPSecret != ""), user.TOTPSecret)
+		bit(user.EmailVerified), bit(user.Disabled), user.GivenName, user.FamilyName, string(raw), string(rawMeta),
+		bit(user.TOTPSecret != ""), user.TOTPSecret, bit(user.MigrationPending))
 	return err
+}
+
+func metadataOrEmpty(attrs map[string]string) map[string]string {
+	defer telemetry.Step("service.metadataOrEmpty")()
+	if attrs == nil {
+		return map[string]string{}
+	}
+	return attrs
 }
 
 func upsertOrg(q database.SQL, org BackupOrg) error {
@@ -686,7 +710,16 @@ func upsertOrg(q database.SQL, org BackupOrg) error {
 	if created.IsZero() {
 		created = time.Now().UTC()
 	}
-	if _, err := q.Exec(`INSERT INTO organizations (id, slug, name, logo_url, created_at) VALUES (?, ?, ?, ?, ?)
+	// A tombstone stays deleted. The backup file has no deleted_at, and delete
+	// already released the slug and domains, so those are not written back.
+	retired, err := orgRetired(q, org.ID)
+	if err != nil {
+		return err
+	}
+	if retired {
+		return nil
+	}
+	if _, err := q.Exec(`INSERT INTO organizations (id, slug, name, logo_url, created_at, deleted_at) VALUES (?, ?, ?, ?, ?, NULL)
 		ON CONFLICT (id) DO UPDATE SET slug = excluded.slug, name = excluded.name, logo_url = excluded.logo_url`,
 		org.ID, org.Slug, org.Name, org.LogoURL, created); err != nil {
 		return err
@@ -703,6 +736,14 @@ func upsertOrg(q database.SQL, org BackupOrg) error {
 }
 
 func replaceOrgMembers(q database.SQL, org BackupOrg) error {
+	// Delete removed memberships. Restore does not put them back on a tombstone.
+	retired, err := orgRetired(q, org.ID)
+	if err != nil {
+		return err
+	}
+	if retired {
+		return nil
+	}
 	if _, err := q.Exec(`DELETE FROM org_memberships WHERE org_id = ?`, org.ID); err != nil {
 		return err
 	}
@@ -716,7 +757,20 @@ func replaceOrgMembers(q database.SQL, org BackupOrg) error {
 	return nil
 }
 
-func upsertClient(q database.SQL, client models.Client) error {
+func orgRetired(q database.SQL, id string) (bool, error) {
+	defer telemetry.Step("service.orgRetired")()
+	var retired int
+	err := q.QueryRow(`SELECT CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END FROM organizations WHERE id = ?`, id).Scan(&retired)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return retired == 1, nil
+}
+
+func (b *Backup) upsertClient(q database.SQL, client models.Client) error {
 	source := client.RegistrationSource
 	if source == "" {
 		source = "management"
@@ -733,6 +787,14 @@ func upsertClient(q database.SQL, client models.Client) error {
 	if updated.IsZero() {
 		updated = created
 	}
+	secret := client.Secret
+	if b != nil && b.clients != nil {
+		sealed, err := b.clients.Seal(client.Secret)
+		if err != nil {
+			return err
+		}
+		secret = sealed
+	}
 	_, err := q.Exec(`INSERT INTO clients (id, secret, name, redirect_uris, grant_types, scopes,
 		token_endpoint_auth_method, dpop_bound_access_tokens,
 		require_pushed_authorization_requests, backchannel_token_delivery_mode,
@@ -743,8 +805,8 @@ func upsertClient(q database.SQL, client models.Client) error {
 		subject_type, sector_identifier_uri,
 		id_token_encrypted_response_alg, id_token_encrypted_response_enc,
 		userinfo_encrypted_response_alg, userinfo_encrypted_response_enc,
-		created_at, updated_at, org_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		created_at, updated_at, org_id, skip_consent, optional_scopes)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET secret = excluded.secret, name = excluded.name,
 		redirect_uris = excluded.redirect_uris, grant_types = excluded.grant_types, scopes = excluded.scopes,
 		token_endpoint_auth_method = excluded.token_endpoint_auth_method,
@@ -765,8 +827,9 @@ func upsertClient(q database.SQL, client models.Client) error {
 		id_token_encrypted_response_enc = excluded.id_token_encrypted_response_enc,
 		userinfo_encrypted_response_alg = excluded.userinfo_encrypted_response_alg,
 		userinfo_encrypted_response_enc = excluded.userinfo_encrypted_response_enc,
-		org_id = excluded.org_id`,
-		client.ID, client.Secret, client.Name, jsonList(client.RedirectURIs), jsonList(client.GrantTypes), jsonList(client.Scopes),
+		org_id = excluded.org_id, skip_consent = excluded.skip_consent,
+		optional_scopes = excluded.optional_scopes`,
+		client.ID, secret, client.Name, jsonList(client.RedirectURIs), jsonList(client.GrantTypes), jsonList(client.Scopes),
 		client.TokenEndpointAuthMethod, bit(client.DPoPBoundAccessTokens),
 		bit(client.RequirePushedAuthorizationRequests), client.BackchannelTokenDeliveryMode,
 		client.BackchannelClientNotificationEndpoint, client.BackchannelAuthenticationRequestSigningAlg,
@@ -776,7 +839,7 @@ func upsertClient(q database.SQL, client models.Client) error {
 		subject, client.SectorIdentifierURI,
 		client.IDTokenEncryptedResponseAlg, client.IDTokenEncryptedResponseEnc,
 		client.UserinfoEncryptedResponseAlg, client.UserinfoEncryptedResponseEnc,
-		created, updated, client.OrgID)
+		created, updated, client.OrgID, bit(client.SkipConsent), jsonList(client.OptionalScopes))
 	return err
 }
 
@@ -806,11 +869,12 @@ func upsertScope(q database.SQL, row models.Scope) error {
 	if created.IsZero() {
 		created = time.Now().UTC()
 	}
-	_, err := q.Exec(`INSERT INTO scopes (name, description, resource_server, is_default, created_at)
-		VALUES (?, ?, ?, ?, ?)
+	_, err := q.Exec(`INSERT INTO scopes (name, description, resource_server, is_default, created_at, label, optional)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (name) DO UPDATE SET description = excluded.description,
-		resource_server = excluded.resource_server, is_default = excluded.is_default`,
-		row.Name, row.Description, row.ResourceServer, bit(row.IsDefault), created)
+		resource_server = excluded.resource_server, is_default = excluded.is_default,
+		label = excluded.label, optional = excluded.optional`,
+		row.Name, row.Description, row.ResourceServer, bit(row.IsDefault), created, row.Label, bit(row.Optional))
 	return err
 }
 

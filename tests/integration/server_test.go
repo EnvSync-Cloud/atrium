@@ -156,10 +156,11 @@ func TestClientRegistration(t *testing.T) {
 	defer cleanup()
 
 	body := map[string]interface{}{
-		"client_name":   "Test Client",
-		"redirect_uris": []string{"https://example.com/callback"},
-		"grant_types":   []string{"authorization_code"},
-		"scope":         "openid profile",
+		"client_name":                "Test Client",
+		"redirect_uris":              []string{"http://127.0.0.1:6274/callback"},
+		"grant_types":                []string{"authorization_code"},
+		"scope":                      "openid profile",
+		"token_endpoint_auth_method": "none",
 	}
 
 	jsonBody, _ := json.Marshal(body)
@@ -168,21 +169,24 @@ func TestClientRegistration(t *testing.T) {
 		t.Fatalf("Failed to register client: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-
+	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusCreated {
-		t.Errorf("Expected status 201, got %d", resp.StatusCode)
+		t.Fatalf("Expected status 201, got %d %s", resp.StatusCode, raw)
 	}
 
 	var result map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.Unmarshal(raw, &result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
 
 	if result["client_id"] == nil {
 		t.Error("Expected client_id in response")
 	}
-	if result["client_secret"] == nil {
-		t.Error("Expected client_secret in response")
+	if _, ok := result["client_secret"]; ok {
+		t.Error("public registration returned client_secret")
+	}
+	if result["token_endpoint_auth_method"] != "none" {
+		t.Errorf("auth method %v", result["token_endpoint_auth_method"])
 	}
 }
 
@@ -190,24 +194,9 @@ func TestClientCredentialsFlow(t *testing.T) {
 	ts, cleanup := setupTestServer(t)
 	defer cleanup()
 
-	regBody := map[string]interface{}{
-		"client_name":   "M2M Client",
-		"redirect_uris": []string{"https://example.com/callback"},
-		"grant_types":   []string{"client_credentials"},
-		"scope":         "openid",
-	}
-
-	jsonBody, _ := json.Marshal(regBody)
-	regResp, _ := http.Post(ts.URL+"/oauth/register", "application/json", bytes.NewBuffer(jsonBody))
-
-	var client map[string]interface{}
-	if err := json.NewDecoder(regResp.Body).Decode(&client); err != nil {
-		t.Fatalf("Failed to decode response: %v", err)
-	}
-	func() { _ = regResp.Body.Close() }()
-
-	clientID := client["client_id"].(string)
-	clientSecret := client["client_secret"].(string)
+	client := registerClient(t, ts.URL, `{"client_name":"M2M Client","redirect_uris":["https://example.com/callback"],"grant_types":["client_credentials"],"scope":"openid"}`)
+	clientID := client.ID
+	clientSecret := client.Secret
 
 	tokenBody := "grant_type=client_credentials&scope=openid"
 	req, _ := http.NewRequest("POST", ts.URL+"/oauth/token", bytes.NewBufferString(tokenBody))
@@ -321,21 +310,7 @@ func TestPasswordGrantUsesHasher(t *testing.T) {
 		t.Fatalf("create user status %d: %s", userResp.StatusCode, userBody)
 	}
 
-	regResp, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"Password App","redirect_uris":["https://example.com/cb"],"grant_types":["password"]}`))
-	if err != nil {
-		t.Fatalf("register client: %v", err)
-	}
-	var client struct {
-		ClientID     string `json:"client_id"`
-		ClientSecret string `json:"client_secret"`
-	}
-	if err := json.NewDecoder(regResp.Body).Decode(&client); err != nil {
-		t.Fatalf("decode client: %v", err)
-	}
-	_ = regResp.Body.Close()
-	if regResp.StatusCode != http.StatusCreated {
-		t.Fatalf("register status %d", regResp.StatusCode)
-	}
+	client := registerClient(t, ts.URL, `{"client_name":"Password App","redirect_uris":["https://example.com/cb"],"grant_types":["password"]}`)
 
 	token := func(password string) (*http.Response, []byte) {
 		t.Helper()
@@ -343,8 +318,8 @@ func TestPasswordGrantUsesHasher(t *testing.T) {
 		form.Set("grant_type", "password")
 		form.Set("username", "ada")
 		form.Set("password", password)
-		form.Set("client_id", client.ClientID)
-		form.Set("client_secret", client.ClientSecret)
+		form.Set("client_id", client.ID)
+		form.Set("client_secret", client.Secret)
 		resp, err := http.Post(ts.URL+"/oauth/token", "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
 		if err != nil {
 			t.Fatalf("token: %v", err)
