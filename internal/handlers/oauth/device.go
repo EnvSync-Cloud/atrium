@@ -1,7 +1,9 @@
 package oauth
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"github.com/bravo68web/atrium/internal/models"
 	"github.com/bravo68web/atrium/internal/oidc"
 	"github.com/bravo68web/atrium/internal/queue"
+	"github.com/bravo68web/atrium/internal/repository"
 	"github.com/bravo68web/atrium/internal/service"
 	"github.com/bravo68web/atrium/internal/telemetry"
 	"github.com/bravo68web/atrium/pkg/crypto"
@@ -364,7 +367,14 @@ func (h *Handler) HandleDeviceVerification(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if r.Form.Get("action") == "deny" {
-		_ = h.deviceRepo.UpdateStatus(dc.DeviceCode, "denied")
+		if err := h.deviceRepo.UpdateStatus(dc.DeviceCode, "denied"); err != nil {
+			if errors.Is(err, repository.ErrDeviceGrantNotPending) {
+				h.completeBrowserDeviceTransition(w, r, dc, session, userCode, client.Name, dc.ClientID, dc.Scopes, false)
+				return
+			}
+			h.renderDevice(w, r, userCode, "Could not deny the device.", client.Name, dc.ClientID, dc.Scopes)
+			return
+		}
 		_ = h.q.Deny(dc.DeviceCode, "User denied the request")
 		h.renderDeviceDone(w, false)
 		return
@@ -376,10 +386,18 @@ func (h *Handler) HandleDeviceVerification(w http.ResponseWriter, r *http.Reques
 		stored = service.WithScopeConsent(append([]string{}, granted...))
 	}
 	if err := h.deviceRepo.SetScopes(dc.DeviceCode, stored); err != nil {
+		if errors.Is(err, repository.ErrDeviceGrantNotPending) {
+			h.completeBrowserDeviceTransition(w, r, dc, session, userCode, client.Name, dc.ClientID, requested, true)
+			return
+		}
 		h.renderDevice(w, r, userCode, "Could not approve the device.", client.Name, dc.ClientID, requested)
 		return
 	}
 	if err := h.deviceRepo.Approve(dc.DeviceCode, session.UserID, session.ID, session.AuthTime); err != nil {
+		if errors.Is(err, repository.ErrDeviceGrantNotPending) {
+			h.completeBrowserDeviceTransition(w, r, dc, session, userCode, client.Name, dc.ClientID, requested, true)
+			return
+		}
 		h.renderDevice(w, r, userCode, "Could not approve the device.", client.Name, dc.ClientID, requested)
 		return
 	}
@@ -442,10 +460,7 @@ func (h *Handler) HandleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 
 	dc, err := h.deviceRepo.GetByUserCode(userCode)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{
-			"error":             "not_found",
-			"error_description": "Device grant not found",
-		})
+		h.writeLookupFailure(w, err, "Device grant not found")
 		return
 	}
 	if time.Now().After(dc.ExpiresAt) || dc.Status == "expired" {
@@ -465,10 +480,7 @@ func (h *Handler) HandleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 
 	user, err := h.userRepo.GetByID(userID)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{
-			"error":             "not_found",
-			"error_description": "User not found",
-		})
+		h.writeLookupFailure(w, err, "User not found")
 		return
 	}
 	if user.Disabled {
@@ -487,12 +499,7 @@ func (h *Handler) HandleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":    "approved",
-			"user_code": dc.UserCode,
-			"user_id":   userID,
-			"client_id": dc.ClientID,
-		})
+		h.writeDeviceApproved(w, dc, userID)
 		return
 	}
 	if dc.Status != "pending" {
@@ -504,6 +511,10 @@ func (h *Handler) HandleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.deviceRepo.Approve(dc.DeviceCode, userID, "", time.Time{}); err != nil {
+		if errors.Is(err, repository.ErrDeviceGrantNotPending) {
+			h.writeDeviceApproveConflict(w, dc.DeviceCode, userID)
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error":             "server_error",
 			"error_description": "Failed to approve device grant",
@@ -513,12 +524,87 @@ func (h *Handler) HandleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 	if h.q != nil {
 		_ = h.q.Approve(dc.DeviceCode, userID)
 	}
+	h.writeDeviceApproved(w, dc, userID)
+}
+
+func (h *Handler) writeLookupFailure(w http.ResponseWriter, err error, missing string) {
+	defer telemetry.Step("oauth.Handler.writeLookupFailure")()
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error":             "not_found",
+			"error_description": missing,
+		})
+		return
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]string{
+		"error":             "server_error",
+		"error_description": "Lookup failed",
+	})
+}
+
+func (h *Handler) writeDeviceApproved(w http.ResponseWriter, dc *models.DeviceCode, userID string) {
+	defer telemetry.Step("oauth.Handler.writeDeviceApproved")()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":    "approved",
 		"user_code": dc.UserCode,
 		"user_id":   userID,
 		"client_id": dc.ClientID,
 	})
+}
+
+func (h *Handler) writeDeviceApproveConflict(w http.ResponseWriter, deviceCode, userID string) {
+	defer telemetry.Step("oauth.Handler.writeDeviceApproveConflict")()
+	current, err := h.deviceRepo.GetByDeviceCode(deviceCode)
+	if err != nil {
+		h.writeLookupFailure(w, err, "Device grant not found")
+		return
+	}
+	if current.Status == "approved" && (current.UserID == "" || current.UserID == userID) {
+		h.writeDeviceApproved(w, current, userID)
+		return
+	}
+	if current.Status == "denied" {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":             "access_denied",
+			"error_description": "Device grant was denied",
+		})
+		return
+	}
+	writeJSON(w, http.StatusConflict, map[string]string{
+		"error":             "invalid_grant",
+		"error_description": "Device grant already approved",
+	})
+}
+
+func (h *Handler) completeBrowserDeviceTransition(w http.ResponseWriter, r *http.Request, dc *models.DeviceCode, session *Session, userCode, clientName, clientID string, requested []string, wantApproved bool) {
+	defer telemetry.Step("oauth.Handler.completeBrowserDeviceTransition")()
+	current, err := h.deviceRepo.GetByDeviceCode(dc.DeviceCode)
+	if err != nil {
+		h.renderDevice(w, r, userCode, "Could not approve the device.", clientName, clientID, requested)
+		return
+	}
+	if wantApproved {
+		if current.Status == "approved" && (current.UserID == "" || current.UserID == session.UserID) {
+			if h.q != nil {
+				_ = h.q.Approve(dc.DeviceCode, session.UserID)
+			}
+			if h.sessions != nil {
+				_ = h.sessions.RecordClient(session.ID, dc.ClientID)
+			}
+			h.renderDeviceDone(w, true)
+			return
+		}
+		h.renderDevice(w, r, userCode, "That code is no longer pending.", clientName, clientID, requested)
+		return
+	}
+	if current.Status == "denied" {
+		if h.q != nil {
+			_ = h.q.Deny(dc.DeviceCode, "User denied the request")
+		}
+		h.renderDeviceDone(w, false)
+		return
+	}
+	h.renderDevice(w, r, userCode, "That code is no longer pending.", clientName, clientID, requested)
 }
 
 func normalizeUserCode(code string) string {
