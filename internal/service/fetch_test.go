@@ -181,8 +181,11 @@ func TestFetchLimiter(t *testing.T) {
 	t.Cleanup(ResetFetchLimiter)
 	limiter := NewFetchLimiter(2, 3, time.Minute)
 	now := time.Now()
-	if !limiter.Allow("a.example", now) || !limiter.Allow("a.example", now) {
-		t.Fatal("first two")
+	if !limiter.Allow("a.example", now) {
+		t.Fatal("first")
+	}
+	if !limiter.Allow("a.example", now) {
+		t.Fatal("second")
 	}
 	if limiter.Allow("a.example", now) {
 		t.Fatal("per-host")
