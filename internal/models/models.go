@@ -38,6 +38,10 @@ type Client struct {
 	UserinfoEncryptedResponseAlg               string    `json:"userinfo_encrypted_response_alg,omitempty"`
 	UserinfoEncryptedResponseEnc               string    `json:"userinfo_encrypted_response_enc,omitempty"`
 	OrgID                                      string    `json:"org_id,omitempty"`
+	LogoURI                                    string    `json:"logo_uri,omitempty"`
+	ClientURI                                  string    `json:"client_uri,omitempty"`
+	TOSURI                                     string    `json:"tos_uri,omitempty"`
+	PolicyURI                                  string    `json:"policy_uri,omitempty"`
 	CreatedAt                                  time.Time `json:"created_at"`
 	UpdatedAt                                  time.Time `json:"updated_at"`
 }

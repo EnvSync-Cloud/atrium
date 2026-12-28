@@ -147,6 +147,7 @@ func (r *Router) setupRoutes() {
 		r2.Post("/par", r.oauthHandler.HandlePAR)
 		r2.Post("/bc-authorize", r.oauthHandler.HandleBCAuthorize)
 		r2.Get("/oob", r.oauthHandler.HandleOOBHelper)
+		r2.Get("/client-logo", r.webCtrl.HandleClientLogo)
 	})
 
 	r.mux.Route("/device", func(r2 chi.Router) {
@@ -230,6 +231,7 @@ func (r *Router) setupRoutes() {
 	r.mux.Route("/consent", func(r2 chi.Router) {
 		r2.Get("/", r.webCtrl.HandleConsentPage)
 		r2.Post("/", r.webCtrl.HandleConsent)
+		r2.Get("/logo", r.webCtrl.HandleClientLogo)
 	})
 
 	MountBrowserExtras(r.mux, r.accountCtrl, r.oauthHandler)

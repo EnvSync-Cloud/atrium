@@ -695,6 +695,9 @@ func (h *Handler) HandleDiscovery(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.Registration.DCREnabled {
 		discovery["registration_endpoint"] = issuer + "/oauth/register"
 	}
+	if h.cfg.Registration.CIMDEnabled {
+		discovery["client_id_metadata_document_supported"] = true
+	}
 
 	if h.cfg.XAA.Enabled {
 		discovery["authorization_grant_profiles_supported"] = []string{config.XAAIDJAGProfile}
