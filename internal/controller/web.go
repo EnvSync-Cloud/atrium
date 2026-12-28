@@ -35,6 +35,7 @@ type WebController struct {
 	social       *service.SocialService
 	audit        *service.AuditLog
 	push         *push.Handler
+	webauthn     *service.WebAuthnService
 }
 
 func (c *WebController) SetPush(h *push.Handler) {
@@ -158,6 +159,12 @@ func (c *WebController) renderPage(w http.ResponseWriter, r *http.Request, page,
 			if extra["PasswordlessMode"] == "" {
 				extra["PasswordlessMode"] = "otp"
 			}
+		}
+		if _, ok := extra["PasskeyEnabled"]; !ok {
+			extra["PasskeyEnabled"] = c.passkeysOn()
+		}
+		if _, ok := extra["AutoPasskey"]; !ok && r != nil {
+			extra["AutoPasskey"] = r.URL.Query().Get("passkey") == "1"
 		}
 	}
 	data := oauthTemplateData(params, extra)

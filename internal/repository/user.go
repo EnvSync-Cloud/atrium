@@ -225,6 +225,8 @@ var userChildDeletes = []string{
 	`DELETE FROM push_registration_tokens WHERE user_id = ?`,
 	`DELETE FROM push_auth_requests WHERE user_id = ?`,
 	`DELETE FROM push_devices WHERE user_id = ?`,
+	`DELETE FROM webauthn_challenges WHERE user_id = ?`,
+	`DELETE FROM webauthn_credentials WHERE user_id = ?`,
 }
 
 func (r *UserRepository) Delete(id string) error {

@@ -35,6 +35,7 @@ type AccountController struct {
 	cfg       *config.Config
 	audit     *service.AuditLog
 	grants    *service.GrantService
+	webauthn  *service.WebAuthnService
 }
 
 func (c *AccountController) SetGrants(g *service.GrantService) {
@@ -166,6 +167,12 @@ func (c *AccountController) HandleMe(w http.ResponseWriter, r *http.Request) {
 	if c.totp != nil {
 		enabled, _ := c.totp.IsMFAEnabled(user.ID)
 		body["mfa_enabled"] = enabled
+	}
+	if c.passkeysOn() {
+		list, err := c.webauthn.List(user.ID)
+		if err == nil {
+			body["passkeys"] = list
+		}
 	}
 	writeJSON(w, http.StatusOK, body)
 }
@@ -647,6 +654,8 @@ func profileStatus(raw string) string {
 		return "That browser was signed out."
 	case "mfa":
 		return "Authenticator removed."
+	case "passkey":
+		return "Passkey updated."
 	case "email":
 		return "Verification email sent."
 	default:
@@ -699,6 +708,12 @@ func (c *AccountController) renderProfile(w http.ResponseWriter, r *http.Request
 	if c.totp != nil {
 		mfaOn, _ = c.totp.IsMFAEnabled(session.UserID)
 	}
+	passkeys := []service.PasskeyView{}
+	if c.passkeysOn() {
+		if list, err := c.webauthn.List(session.UserID); err == nil {
+			passkeys = list
+		}
+	}
 	browsers := []profileSession{}
 	if c.sessions != nil {
 		if list, err := c.sessions.List(session.UserID); err == nil {
@@ -715,15 +730,17 @@ func (c *AccountController) renderProfile(w http.ResponseWriter, r *http.Request
 		}
 	}
 	c.render(w, r, "profile.html", map[string]any{
-		"Username":      name,
-		"Email":         email,
-		"EmailVerified": verified,
-		"MFAEnabled":    mfaOn,
-		"Sessions":      browsers,
-		"Grants":        view,
-		"Removed":       removed,
-		"Error":         message,
-		"Status":        status,
+		"Username":       name,
+		"Email":          email,
+		"EmailVerified":  verified,
+		"MFAEnabled":     mfaOn,
+		"PasskeyEnabled": c.passkeysOn(),
+		"Passkeys":       passkeys,
+		"Sessions":       browsers,
+		"Grants":         view,
+		"Removed":        removed,
+		"Error":          message,
+		"Status":         status,
 	})
 }
 

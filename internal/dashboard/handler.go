@@ -219,6 +219,7 @@ func (h *Handler) meta(w http.ResponseWriter, r *http.Request) {
 		"org_enabled":          cfg.Org.Enabled,
 		"org_autolookup":       cfg.Org.EnabledDomainBasedAutolookup,
 		"mfa_enabled":          cfg.Security.MFA.Enabled,
+		"webauthn_enabled":     cfg.Security.WebAuthn.Enabled,
 		"management_client_id": cfg.Management.ClientID,
 		"issuer":               issuer,
 		"endpoints":            endpoints(issuer, cfg.Push.Enabled),

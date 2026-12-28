@@ -195,6 +195,8 @@ pairwise` receives a sector subject. See [Configuration](CONFIG.md).
 | Method | Path | Role |
 | --- | --- | --- |
 | GET, POST | `/login` | Password form |
+| POST | `/login/passkey/begin` | Start passkey sign-in |
+| POST | `/login/passkey/finish` | Finish passkey sign-in |
 | POST | `/login/mfa` | TOTP step |
 | GET | `/login/social/{id}` | Start social login |
 | GET | `/login/social/{id}/callback` | Finish social login |
@@ -246,6 +248,11 @@ GET    /api/me/activity
 GET    /api/me/login-analytics?window=720h
 GET    /api/me/consents
 DELETE /api/me/consents/{clientID}
+GET    /api/me/passkeys
+POST   /api/me/passkeys/register/begin
+POST   /api/me/passkeys/register/finish
+PATCH  /api/me/passkeys/{passkeyID}
+DELETE /api/me/passkeys/{passkeyID}
 ```
 
 `DELETE /api/me/consents/{clientID}` removes that application's consent
@@ -254,8 +261,9 @@ and revokes its access and refresh tokens. The same removal is
 the browser page `GET /profile` for the signed-in user.
 
 `/profile` also changes the password, sends a verification email, turns
-off an authenticator after a valid code, and signs out other browsers.
-The current browser has no sign-out button on that list.
+off an authenticator after a valid code, enrolls and revokes passkeys, and
+signs out other browsers. The current browser has no sign-out button on
+that list. Passkey login skips TOTP and marks the session MFA-verified.
 
 `window` is a Go duration. The default is 30 days (`720h`).
 
@@ -295,6 +303,11 @@ POST   /api/users/{id}/mfa/enable
 POST   /api/users/{id}/mfa/verify
 GET    /api/users/{id}/mfa/status
 POST   /api/users/{id}/mfa/disable
+GET    /api/users/{id}/passkeys
+POST   /api/users/{id}/passkeys/register/begin
+POST   /api/users/{id}/passkeys/register/finish
+PATCH  /api/users/{id}/passkeys/{passkeyID}
+DELETE /api/users/{id}/passkeys/{passkeyID}
 GET    /api/users/{id}/sessions
 DELETE /api/users/{id}/sessions/{sid}
 GET    /api/users/{id}/activity

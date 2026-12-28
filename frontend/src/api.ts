@@ -15,6 +15,7 @@ export type Meta = {
   org_enabled: boolean
   org_autolookup: boolean
   mfa_enabled: boolean
+  webauthn_enabled?: boolean
   management_client_id: string
   issuer: string
   endpoints: Record<string, string>

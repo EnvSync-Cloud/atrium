@@ -43,6 +43,9 @@ func CSRFMatch(r *http.Request) bool {
 		return false
 	}
 	got := r.FormValue("csrf_token")
+	if got == "" {
+		got = r.Header.Get("X-CSRF-Token")
+	}
 	if len(got) != len(c.Value) {
 		return false
 	}

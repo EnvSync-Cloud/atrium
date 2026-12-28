@@ -181,6 +181,7 @@ type SecurityConfig struct {
 	Password                  PasswordPolicy      `yaml:"password"`
 	BotProtection             BotProtectionConfig `yaml:"bot_protection"`
 	MFA                       MFAConfig           `yaml:"mfa"`
+	WebAuthn                  WebAuthnConfig      `yaml:"webauthn"`
 	MTLS                      MTLSConfig          `yaml:"mtls"`
 	DPoP                      DPoPConfig          `yaml:"dpop"`
 }
@@ -400,6 +401,10 @@ func DefaultConfig() *Config {
 				Digits:   6,
 				Period:   30,
 			},
+			WebAuthn: WebAuthnConfig{
+				Enabled:      true,
+				ChallengeTTL: 5 * time.Minute,
+			},
 			MTLS: MTLSConfig{
 				Enabled:          false,
 				CertBinding:      false,
@@ -556,6 +561,9 @@ func ValidateReady(cfg *Config) error {
 	if err := ValidateXAA(cfg); err != nil {
 		return err
 	}
+	if err := ValidateWebAuthn(cfg); err != nil {
+		return err
+	}
 	if err := ValidateRegistration(cfg); err != nil {
 		return err
 	}
@@ -687,6 +695,7 @@ func (c *Config) Normalize() {
 	}
 	c.normalizeXAA()
 	c.normalizeOptionalScopes()
+	c.normalizeWebAuthn()
 }
 
 func (c *Config) normalizeOptionalScopes() {
