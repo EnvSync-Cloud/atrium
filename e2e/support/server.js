@@ -241,7 +241,7 @@ async function startServer(overrides = {}) {
   const child = spawn(binPath, ["-config", cfgPath, "-port", String(port)], {
     cwd: repoRoot,
     stdio: ["ignore", "pipe", "pipe"],
-    env: process.env,
+    env: { ...process.env, ATRIUM_TEST_UNSAFE_FETCH: "1" },
   });
   let logs = "";
   const logPath = process.env.E2E_SERVER_LOG || "";

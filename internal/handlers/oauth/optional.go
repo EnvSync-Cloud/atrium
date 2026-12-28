@@ -14,6 +14,11 @@ func (h *Handler) SetScopeRepo(repo *repository.ScopeRepository) {
 	}
 }
 
+func (h *Handler) OptionalCatalog() map[string]service.OptionalDef {
+	defer telemetry.Step("oauth.Handler.OptionalCatalog")()
+	return h.optionalCatalog()
+}
+
 func (h *Handler) optionalCatalog() map[string]service.OptionalDef {
 	defer telemetry.Step("oauth.Handler.optionalCatalog")()
 	var configured []service.OptionalDef
@@ -68,7 +73,7 @@ func (h *Handler) consentOptional(client *models.Client, requested []string) []s
 	}
 	catalog := h.optionalCatalog()
 	names := service.OptionalNames(client.OptionalScopes, catalog)
-	if !dcrRegistered(client) {
+	if !dcrRegistered(client) && !cimdRegistered(client) {
 		return names
 	}
 	return service.MergeNameList(names, service.CatalogOptional(requested, catalog))

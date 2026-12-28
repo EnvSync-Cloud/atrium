@@ -175,6 +175,39 @@ async function checkOrganization(page, org) {
   }
 }
 
+async function completeConsent(page, options) {
+  const wizardContinue = page.locator('button[value="continue"]');
+  if (await wizardContinue.count()) {
+    await wizardContinue.click();
+    await page.waitForSelector('button[value="authorize"], button[value="review"]', { timeout: 20000 });
+    const review = page.locator('button[value="review"]');
+    if (await review.count()) {
+      const radios = page.locator('input[type="radio"][name="organization"]');
+      if (await radios.count()) {
+        if (options && options.org) {
+          await checkOrganization(page, options.org);
+        } else {
+          await radios.first().check();
+        }
+      }
+      await review.click();
+      await page.waitForSelector('button[value="authorize"]', { timeout: 20000 });
+    }
+    const decision = options && options.consent && options.consent !== true ? options.consent : "authorize";
+    const button = decision === "deny" ? "cancel" : decision;
+    await Promise.all([
+      page.waitForURL(isCallback, { timeout: 20000 }),
+      page.locator(`button[value="${button}"]`).click(),
+    ]);
+    return;
+  }
+  const decision = (options && options.consent) || "approve";
+  await Promise.all([
+    page.waitForURL(isCallback, { timeout: 20000 }),
+    page.locator(`button[value="${decision}"]`).click(),
+  ]);
+}
+
 async function authorize(page, url, options) {
   await page.goto(url);
   if (page.url().includes("/login")) {
@@ -205,12 +238,8 @@ async function authorize(page, url, options) {
       await options.onConsent(page);
     }
     page._oauthCookies = await page.context().cookies();
-    const decision = options.consent || "approve";
     try {
-      await Promise.all([
-        page.waitForURL(isCallback, { timeout: 20000 }),
-        page.locator(`button[value="${decision}"]`).click(),
-      ]);
+      await completeConsent(page, options);
     } catch (err) {
       await failDump(page, err);
     }

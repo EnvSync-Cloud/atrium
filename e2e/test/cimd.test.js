@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const https = require("node:https");
 const path = require("node:path");
 const { startServer } = require("../support/server");
-const { shortID } = require("../support/pkce");
+const { pkcePair, shortID } = require("../support/pkce");
 const { createUser, tokenRequest } = require("../support/oauth");
 const { newPage, authorize, closeBrowser, callbackURL } = require("../support/browser");
 
@@ -65,11 +65,14 @@ describe("CIMD", function () {
   it("fetches the metadata document once and sends the browser to login", async function () {
     const redirectURI = await callbackURL();
     metadata.setRedirect(redirectURI);
+    const pkce = pkcePair();
     const authorizeURL = new URL(`${server.base}/oauth/authorize`);
     authorizeURL.searchParams.set("client_id", metadata.url);
     authorizeURL.searchParams.set("redirect_uri", redirectURI);
     authorizeURL.searchParams.set("response_type", "code");
     authorizeURL.searchParams.set("scope", "openid");
+    authorizeURL.searchParams.set("code_challenge", pkce.challenge);
+    authorizeURL.searchParams.set("code_challenge_method", pkce.method);
     const first = await fetch(authorizeURL, { redirect: "manual" });
     assert.equal(first.status, 302, await first.text());
     assert.match(first.headers.get("location"), /\/login/);
@@ -81,21 +84,19 @@ describe("CIMD", function () {
 
     const user = await createUser(server, { username: shortID("cimd") });
     const page = await newPage();
-    const url = new URL(`${server.base}/oauth/authorize`);
-    url.searchParams.set("client_id", metadata.url);
-    url.searchParams.set("redirect_uri", redirectURI);
-    url.searchParams.set("response_type", "code");
-    url.searchParams.set("scope", "openid");
-    const callback = await authorize(page, url.toString(), user);
+    const callback = await authorize(page, authorizeURL.toString(), user);
     const issued = await tokenRequest(server.base, {
       grant_type: "authorization_code",
       code: callback.searchParams.get("code"),
       redirect_uri: redirectURI,
+      code_verifier: pkce.verifier,
     }, { id: metadata.url });
     assert.equal(issued.status, 200, JSON.stringify(issued.body));
     assert.ok(issued.body.access_token);
     const before = metadata.hits();
-    await authorize(page, url.toString(), user);
+    const later = pkcePair();
+    authorizeURL.searchParams.set("code_challenge", later.challenge);
+    await authorize(page, authorizeURL.toString(), user);
     assert.equal(metadata.hits(), before);
     await page.context().close();
   });

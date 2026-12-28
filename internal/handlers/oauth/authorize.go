@@ -338,9 +338,10 @@ func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A dynamically registered client consents first, then chooses one organization.
+	// MCP (DCR, CIMD, static MCP) consents first via the three-step wizard,
+	// then chooses an organization if one is still unnamed.
 	// A first-party client keeps organization, then consent.
-	if dcrRegistered(client) {
+	if service.UsesMCPConsentWizard(client) {
 		if requestedActor != "" {
 			if !h.takeActorConsent(session.ID, clientID, requestedActor) {
 				telemetry.Interaction("consent")

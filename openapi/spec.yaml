@@ -856,6 +856,33 @@ paths:
         "404":
           description: security.oob_helper is false
 
+  /oauth/client-logo:
+    get:
+      tags: [OAuth 2.0]
+      summary: Same-origin client logo proxy
+      description: |
+        Fetches a registered client's `logo_uri` through Atrium and returns PNG, JPEG, or WebP
+        bytes. The request requires an authenticated browser session. SVG, HTML, `data:`, and
+        `javascript:` logos are rejected. Missing or invalid logos return 404 so the consent
+        UI can fall back to client initials.
+      operationId: clientLogo
+      parameters:
+        - name: client_id
+          in: query
+          required: true
+          schema:
+            type: string
+          description: OAuth client identifier whose stored logo_uri should be proxied
+      responses:
+        "200":
+          description: Image bytes with X-Content-Type-Options nosniff
+          content:
+            image/png: {}
+            image/jpeg: {}
+            image/webp: {}
+        "404":
+          description: Not signed in, unknown client, or logo could not be fetched safely
+
   /oauth/token:
     post:
       tags: [OAuth 2.0]

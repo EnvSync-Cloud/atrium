@@ -145,14 +145,29 @@ func (h *Handler) SetOrgs(orgs *service.OrgService) {
 
 func (h *Handler) ClientName(id string) string {
 	defer telemetry.Step("oauth.Handler.ClientName")()
-	if h == nil || h.clientRepo == nil || id == "" {
-		return ""
-	}
-	client, err := h.clientRepo.GetByID(id)
-	if err != nil || client == nil {
+	client := h.ConsentClient(id)
+	if client == nil {
 		return ""
 	}
 	return client.Name
+}
+
+// ConsentClient loads a client for consent and logo rendering.
+func (h *Handler) ConsentClient(id string) *models.Client {
+	defer telemetry.Step("oauth.Handler.ConsentClient")()
+	if h == nil || id == "" {
+		return nil
+	}
+	if h.clientRepo != nil {
+		if client, err := h.clientRepo.GetByID(id); err == nil && client != nil {
+			return client
+		}
+	}
+	client, code, _ := h.resolveClient(context.Background(), id, "")
+	if code != "" {
+		return nil
+	}
+	return client
 }
 
 // ClientRedirectURIs returns the redirect URIs registered for a client.
@@ -328,7 +343,7 @@ func (h *Handler) hasConsented(userID, clientID, scope string) bool {
 	defer telemetry.Step("oauth.Handler.hasConsented")()
 	if h.clientRepo != nil {
 		client, err := h.clientRepo.GetByID(clientID)
-		if err == nil && client != nil && client.SkipConsent && !dcrRegistered(client) {
+		if err == nil && client != nil && client.SkipConsent && !dcrRegistered(client) && !cimdRegistered(client) && !service.UsesMCPConsentWizard(client) {
 			return true
 		}
 	}
@@ -1009,6 +1024,12 @@ func (h *Handler) UserOrgs(userID string) ([]*models.Organization, error) {
 	return h.orgs.ListForUser(userID)
 }
 
+// OrgsEnabled reports whether organization selection is active.
+func (h *Handler) OrgsEnabled() bool {
+	defer telemetry.Step("oauth.Handler.OrgsEnabled")()
+	return h != nil && h.orgs != nil && h.orgs.Enabled()
+}
+
 func (h *Handler) orgSlug(orgID string) string {
 	defer telemetry.Step("oauth.Handler.orgSlug")()
 	if h == nil || h.orgs == nil || orgID == "" {
@@ -1056,7 +1077,7 @@ func (h *Handler) applyOrg(client *models.Client, user *models.User, requested s
 	// A dynamically registered client records an organization only when the
 	// request names one, or the client itself is bound. Domain autolookup
 	// does not fill that in.
-	if dcrRegistered(client) && h.orgs.Enabled() && (client == nil || strings.TrimSpace(client.OrgID) == "") && strings.TrimSpace(requested) == "" {
+	if (dcrRegistered(client) || cimdRegistered(client) || service.UsesMCPConsentWizard(client)) && h.orgs.Enabled() && (client == nil || strings.TrimSpace(client.OrgID) == "") && strings.TrimSpace(requested) == "" {
 		return "", "", "access_denied", service.OrgEmptyDescription
 	}
 	choice, err := h.orgs.Resolve(client, user, requested)
