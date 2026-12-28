@@ -566,6 +566,10 @@ func (db *DB) Migrate() error {
 		`ALTER TABLE scopes ADD COLUMN optional INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE sessions ADD COLUMN migration_password INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE access_tokens ADD COLUMN id TEXT`,
+		`ALTER TABLE clients ADD COLUMN logo_uri TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE clients ADD COLUMN client_uri TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE clients ADD COLUMN tos_uri TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE clients ADD COLUMN policy_uri TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, alter := range alters {
 		if _, err := db.Exec(alter); err != nil && db.driver == "postgres" && !isDuplicateColumn(err) {

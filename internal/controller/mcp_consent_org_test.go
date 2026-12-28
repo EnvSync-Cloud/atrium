@@ -44,7 +44,7 @@ func TestMCPConsentAndOrgSelector(t *testing.T) {
 		}
 	})
 
-	t.Run("required consent and optional checkboxes", func(t *testing.T) {
+	t.Run("step 1 shows access levels and unverified client", func(t *testing.T) {
 		env.signIn(t, "ada")
 		env.forget(t, "ada", "dcr")
 		resp := env.authorize(t, "dcr", "ada-required", mcpScope, "", "")
@@ -55,16 +55,16 @@ func TestMCPConsentAndOrgSelector(t *testing.T) {
 		if page.code != http.StatusOK {
 			t.Fatalf("consent %d", page.code)
 		}
-		assertMCPConsent(t, page.body)
-		if !strings.Contains(page.body, "Required") || strings.Contains(page.body, " checked") || strings.Contains(page.body, `value="openid"`) {
-			t.Fatalf("required rows %s", page.body)
+		assertMCPWizardStep1(t, page.body)
+		if strings.Contains(page.body, "scope_consent") {
+			t.Fatal("scope_consent displayed")
 		}
 	})
 
 	t.Run("decline returns access_denied", func(t *testing.T) {
 		env.signIn(t, "ada")
 		env.forget(t, "ada", "dcr")
-		denied := env.postConsent(t, "dcr", "ada-deny", "deny", nil)
+		denied := env.postConsent(t, "dcr", "ada-deny", "cancel", nil)
 		loc := denied.location
 		if denied.code != http.StatusFound {
 			t.Fatalf("deny %d %s", denied.code, denied.body)
@@ -105,6 +105,9 @@ func TestMCPConsentAndOrgSelector(t *testing.T) {
 		env.forget(t, "ada", "dcr")
 		page := env.consentThenOrg(t, "dcr", "ada-list", mcpScope, "", "", nil)
 		body := page.body
+		if !strings.Contains(body, `id="org-filter"`) || strings.Contains(body, "All Tenants") {
+			t.Fatalf("org search %s", body)
+		}
 		for _, name := range []string{"Field Notes", "Archive"} {
 			if !strings.Contains(body, name) || !strings.Contains(body, `value="`+env.orgs[name]+`"`) {
 				t.Fatalf("missing %s in %s", name, body)
@@ -115,7 +118,7 @@ func TestMCPConsentAndOrgSelector(t *testing.T) {
 				t.Fatalf("listed %s", name)
 			}
 		}
-		rejected := env.postOrg(t, body, "continue", env.orgs["Outside Co"])
+		rejected := env.postWizard(t, body, "review", url.Values{"organization": {env.orgs["Outside Co"]}})
 		if rejected.code != http.StatusOK || !strings.Contains(rejected.body, "Choose an organization you belong to") {
 			t.Fatalf("non member %d %s", rejected.code, rejected.body)
 		}
@@ -126,29 +129,32 @@ func TestMCPConsentAndOrgSelector(t *testing.T) {
 		env.forget(t, "bea", "dcr")
 		page := env.consentThenOrg(t, "dcr", "bea-one", mcpScope, "", "", nil)
 		id := env.orgs["Field Notes"]
-		if !strings.Contains(page.body, "This application will use this organization.") || !strings.Contains(page.body, `value="`+id+`" required checked>`) {
+		if !strings.Contains(page.body, "Choose an organization") || !strings.Contains(page.body, `value="`+id+`"`) || !strings.Contains(page.body, " checked") {
 			t.Fatalf("single org %s", page.body)
 		}
 		if strings.Contains(page.body, "Archive") {
 			t.Fatal("single org page listed another organization")
 		}
-		tok := env.finishOrg(t, page.body, "bea-one", id)
+		tok := env.finishWizard(t, page.body, "bea-one", id, nil)
 		assertOrgClaim(t, tok.access, id, "field-notes")
 	})
 
-	t.Run("empty membership explains and redirects", func(t *testing.T) {
+	t.Run("empty membership explains and cannot continue", func(t *testing.T) {
 		env.signIn(t, "cara")
 		env.forget(t, "cara", "dcr")
 		page := env.consentThenOrg(t, "dcr", "cara-empty", "openid profile", "", "", nil)
-		if !strings.Contains(page.body, service.OrgEmptyDescription) || !strings.Contains(page.body, service.OrgEmptyHelp) || !strings.Contains(page.body, "Back to the application") {
+		if !strings.Contains(page.body, service.OrgEmptyDescription) || !strings.Contains(page.body, service.OrgEmptyHelp) {
 			t.Fatalf("empty page %s", page.body)
 		}
 		if strings.Contains(page.body, `type="radio"`) {
 			t.Fatal("empty page offered a radio")
 		}
-		denied := env.postOrg(t, page.body, "cancel", "")
+		if !strings.Contains(page.body, `disabled`) {
+			t.Fatal("review was enabled")
+		}
+		denied := env.postWizard(t, page.body, "cancel", nil)
 		q := mustParseQuery(t, denied.location)
-		if denied.code != http.StatusFound || q.Get("error") != "access_denied" || q.Get("error_description") != service.OrgEmptyDescription || q.Get("state") != "cara-empty" {
+		if denied.code != http.StatusFound || q.Get("error") != "access_denied" || q.Get("error_description") != "User denied the request" || q.Get("state") != "cara-empty" {
 			t.Fatalf("empty redirect %d %s", denied.code, denied.location)
 		}
 	})
@@ -157,25 +163,26 @@ func TestMCPConsentAndOrgSelector(t *testing.T) {
 		env.signIn(t, "ada")
 		env.forget(t, "ada", "dcr")
 		page := env.consentThenOrg(t, "dcr", "ada-cancel", "openid profile", "", "", nil)
-		denied := env.postOrg(t, page.body, "cancel", "")
+		denied := env.postWizard(t, page.body, "cancel", nil)
 		q := mustParseQuery(t, denied.location)
-		if denied.code != http.StatusFound || q.Get("error") != "access_denied" || q.Get("error_description") != service.OrgCancelDescription || q.Get("state") != "ada-cancel" {
+		if denied.code != http.StatusFound || q.Get("error") != "access_denied" || q.Get("error_description") != "User denied the request" || q.Get("state") != "ada-cancel" {
 			t.Fatalf("cancel %d %s", denied.code, denied.location)
 		}
 	})
 
-	t.Run("named organization skips the selector", func(t *testing.T) {
+	t.Run("named organization is preselected on step 2", func(t *testing.T) {
 		env.signIn(t, "ada")
 		env.forget(t, "ada", "dcr")
 		start := env.authorize(t, "dcr", "ada-named", "openid profile", "", env.orgs["Archive"])
 		if !strings.Contains(start.location, "/consent") || strings.Contains(start.location, "/organization") {
 			t.Fatalf("named authorize %s", start.location)
 		}
-		approved := env.approveConsent(t, start.location, nil)
-		if strings.Contains(approved.location, "/organization") {
-			t.Fatalf("named consent returned to the selector %s", approved.location)
+		step1 := env.get(t, start.location)
+		step2 := env.postWizard(t, step1.body, "continue", url.Values{"preset": {"minimal"}})
+		if step2.code != http.StatusOK || !strings.Contains(step2.body, env.orgs["Archive"]) || !strings.Contains(step2.body, " checked") {
+			t.Fatalf("named step 2 %d %s", step2.code, step2.body)
 		}
-		tok := env.exchangeLocation(t, "dcr", approved.location, "")
+		tok := env.finishWizard(t, step2.body, "ada-named", env.orgs["Archive"], nil)
 		assertIssued(t, tok, "openid profile", false)
 		assertOrgClaim(t, tok.access, env.orgs["Archive"], "archive")
 	})
@@ -277,12 +284,125 @@ func TestMCPConsentAndOrgSelector(t *testing.T) {
 			t.Fatalf("login return %s", logged.location)
 		}
 	})
+
+	t.Run("raw scopes reject unknown and keep required identity", func(t *testing.T) {
+		env.signIn(t, "ada")
+		env.forget(t, "ada", "dcr")
+		start := env.authorize(t, "dcr", "ada-raw", "openid profile", "", "")
+		page := env.get(t, start.location)
+		bad := env.postWizard(t, page.body, "continue", url.Values{
+			"preset": {"minimal"}, "use_raw": {"1"}, "raw_scopes": {"admin openid"},
+		})
+		if bad.code != http.StatusOK || !strings.Contains(bad.body, "not available") {
+			t.Fatalf("unknown scope %d %s", bad.code, bad.body)
+		}
+		missing := env.postWizard(t, page.body, "continue", url.Values{
+			"preset": {"minimal"}, "use_raw": {"1"}, "raw_scopes": {"profile"},
+		})
+		if missing.code != http.StatusOK || !strings.Contains(missing.body, "required") {
+			t.Fatalf("removed identity %d %s", missing.code, missing.body)
+		}
+	})
+
+	t.Run("foreign named org is not preselected", func(t *testing.T) {
+		env.signIn(t, "ada")
+		env.forget(t, "ada", "dcr")
+		start := env.authorize(t, "dcr", "ada-foreign", "openid profile", "", env.orgs["Outside Co"])
+		page := env.get(t, start.location)
+		if strings.Contains(page.body, "You are not a member of the requested organization.") {
+			return
+		}
+		step2 := env.postWizard(t, page.body, "continue", url.Values{"preset": {"minimal"}})
+		if !strings.Contains(step2.body, "You are not a member of the requested organization.") {
+			t.Fatalf("foreign org %s", step2.body)
+		}
+		if strings.Contains(step2.body, `value="`+env.orgs["Outside Co"]+`" checked`) {
+			t.Fatal("foreign org preselected")
+		}
+	})
+
+	t.Run("step 3 keeps sensitive off and profile footer", func(t *testing.T) {
+		env.signIn(t, "ada")
+		env.forget(t, "ada", "dcr")
+		step2 := env.consentThenOrg(t, "dcr", "ada-review", mcpScope, "", "", nil)
+		step3 := env.postWizard(t, step2.body, "review", url.Values{"organization": {env.orgs["Field Notes"]}})
+		assertMCPWizardStep3(t, step3.body, "Field Notes")
+		if strings.Contains(step3.body, `name="sensitive_scope" value="token_vault"`) && strings.Contains(step3.body, `name="sensitive_scope" value="token_vault" checked`) {
+			t.Fatal("token_vault started on")
+		}
+		tampered := env.postWizard(t, step3.body, "authorize", url.Values{
+			"organization": {env.orgs["Field Notes"]},
+			"grant_scope":  {"admin"},
+		})
+		if tampered.code != http.StatusOK || !strings.Contains(tampered.body, "not available") {
+			t.Fatalf("tamper %d %s", tampered.code, tampered.body)
+		}
+	})
+
+	t.Run("mcp presets grant catalog scopes beyond the request", func(t *testing.T) {
+		env.signIn(t, "ada")
+		env.forget(t, "ada", "mcp")
+		step2 := env.consentThenOrg(t, "mcp", "ada-preset", "openid mcp:access.read", "", "", nil)
+		step3 := env.postWizard(t, step2.body, "review", url.Values{
+			"organization": {env.orgs["Field Notes"]},
+			"preset":       {"readonly"},
+			"base_scopes":  {"openid mcp:access.read mcp:guide.read mcp:projects.read mcp:environments.read mcp:secrets.read mcp:variables.read mcp:changes.read mcp:members.read mcp:audit.read mcp:agents.read"},
+		})
+		if !strings.Contains(step3.body, "View projects") || !strings.Contains(step3.body, "mcp:projects.read") || !strings.Contains(step3.body, "mcp:guide.read") {
+			t.Fatalf("groups %s", step3.body)
+		}
+		approved := env.postWizard(t, step3.body, "authorize", url.Values{
+			"organization": {env.orgs["Field Notes"]},
+			"grant_scope":  {"mcp:access.read", "mcp:guide.read", "mcp:projects.read"},
+		})
+		if approved.code != http.StatusFound {
+			t.Fatalf("authorize %d %s", approved.code, approved.body)
+		}
+		tok := env.exchangeLocation(t, "mcp", approved.location, "")
+		if !scopeHas(tok.scope, "openid") || !scopeHas(tok.scope, "mcp:projects.read") || scopeHas(tok.scope, "mcp:projects.delete") {
+			t.Fatalf("preset grant %q", tok.scope)
+		}
+	})
+
+	t.Run("client supplied html is escaped", func(t *testing.T) {
+		env.signIn(t, "ada")
+		start := env.authorize(t, "xss", "ada-xss", "openid", "", "")
+		page := env.get(t, start.location)
+		if strings.Contains(page.body, "<script>alert(1)</script>") {
+			t.Fatal("unescaped script")
+		}
+		if !strings.Contains(page.body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+			t.Fatalf("name not escaped %s", page.body)
+		}
+	})
+
+	t.Run("cimd client uses the wizard", func(t *testing.T) {
+		env.signIn(t, "ada")
+		env.forget(t, "ada", "cimd")
+		start := env.authorize(t, "cimd", "ada-cimd", "openid profile", "", "")
+		page := env.get(t, start.location)
+		assertMCPWizardStep1(t, page.body)
+		if !strings.Contains(page.body, "Metadata Notes") {
+			t.Fatalf("cimd name %s", page.body)
+		}
+	})
+
+	t.Run("prompt none cannot skip a new cimd grant", func(t *testing.T) {
+		env.signIn(t, "ada")
+		env.forget(t, "ada", "cimd")
+		none := env.authorize(t, "cimd", "ada-cimd-none", "openid", "none", env.orgs["Field Notes"])
+		q := mustParseQuery(t, none.location)
+		if none.code != http.StatusFound || q.Get("error") != "consent_required" {
+			t.Fatalf("prompt none cimd %d %s", none.code, none.location)
+		}
+	})
 }
 
 type mcpEnv struct {
 	ts       *httptest.Server
 	client   *http.Client
 	oauth    *oauth.Handler
+	clients  *repository.ClientRepository
 	consents *repository.ConsentRepository
 	users    map[string]string
 	orgs     map[string]string
@@ -305,6 +425,8 @@ func newMCPEnv(t *testing.T) *mcpEnv {
 	cfg.Security.MFA.Required = false
 	cfg.Security.IdentifierFirst = false
 	cfg.Org.Enabled = true
+	cfg.Security.AllowInsecureFetch = true
+	cfg.Security.FetchAllowIPs = []string{"127.0.0.1", "::1"}
 	cfg.OIDC.OptionalScopes = []config.OptionalScopeConfig{
 		{Name: "token_vault", Label: "token_vault"},
 		{Name: "custom_a", Label: "Custom A", Description: "Reads custom records"},
@@ -336,7 +458,7 @@ func newMCPEnv(t *testing.T) *mcpEnv {
 	}
 	oauthH.SetTemplates(web.Templates())
 
-	env := &mcpEnv{oauth: oauthH, consents: consents, users: map[string]string{}, orgs: map[string]string{}}
+	env := &mcpEnv{oauth: oauthH, clients: clients, consents: consents, users: map[string]string{}, orgs: map[string]string{}}
 	for _, name := range []string{"ada", "bea", "cara"} {
 		user, err := users.CreateUser(name, "Correct-horse-1", name+"@example.com", "")
 		if err != nil {
@@ -391,15 +513,43 @@ func newMCPEnv(t *testing.T) *mcpEnv {
 			t.Fatal(err)
 		}
 	}
+	mcpScopes := append(append([]string{"openid", "profile"}, service.MCPCatalogNames()...), "token_vault")
+	if err := clients.Create(&models.Client{
+		ID: "mcp", Name: "MCP Agent", RedirectURIs: []string{mcpRedirect},
+		GrantTypes: []string{"authorization_code"}, Scopes: mcpScopes,
+		TokenEndpointAuthMethod: "none", RegistrationSource: "dcr",
+		DCREnabled: true, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := clients.Create(&models.Client{
+		ID: "xss", Name: "<script>alert(1)</script>", RedirectURIs: []string{mcpRedirect},
+		GrantTypes: []string{"authorization_code"}, Scopes: []string{"openid"},
+		TokenEndpointAuthMethod: "none", RegistrationSource: "dcr",
+		DCREnabled: true, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := clients.Create(&models.Client{
+		ID: "cimd", Name: "Metadata Notes", RedirectURIs: []string{mcpRedirect},
+		GrantTypes: []string{"authorization_code"}, Scopes: []string{"openid", "profile"},
+		TokenEndpointAuthMethod: "none", RegistrationSource: "cimd",
+		CIMDEnabled: true, ClientURI: "https://app.example", TOSURI: "https://app.example/tos",
+		PolicyURI: "https://app.example/privacy", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	mux := chi.NewRouter()
 	mux.Get("/login", web.HandleLoginPage)
 	mux.Post("/login", web.HandleLogin)
 	mux.Get("/consent", web.HandleConsentPage)
 	mux.Post("/consent", web.HandleConsent)
+	mux.Get("/consent/logo", web.HandleClientLogo)
 	mux.Get("/organization", web.HandleOrgSelectPage)
 	mux.Post("/organization", web.HandleOrgSelect)
 	mux.Get("/oauth/authorize", oauthH.HandleAuthorize)
+	mux.Get("/oauth/client-logo", web.HandleClientLogo)
 	mux.Post("/oauth/token", oauthH.HandleToken)
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
@@ -416,6 +566,11 @@ func (e *mcpEnv) signIn(t *testing.T, username string) {
 	e.oauth.SetSessionRequest(sign, httptest.NewRequest(http.MethodGet, e.ts.URL+"/", nil), e.users[username], username, true)
 	base, _ := url.Parse(e.ts.URL)
 	e.client.Jar.SetCookies(base, sign.Result().Cookies())
+}
+
+func (e *mcpEnv) createClient(t *testing.T, client *models.Client) error {
+	t.Helper()
+	return e.clients.Create(client)
 }
 
 func (e *mcpEnv) forget(t *testing.T, username, clientID string) {
@@ -449,27 +604,23 @@ func (e *mcpEnv) authorize(t *testing.T, clientID, state, scope, prompt, organiz
 func (e *mcpEnv) postConsent(t *testing.T, clientID, state, action string, optional []string) pageResult {
 	t.Helper()
 	page := e.get(t, "/consent?"+e.query(clientID, state, mcpScope, "", ""))
-	if strings.Contains(page.body, " checked") {
-		t.Fatalf("consent checkbox was selected %s", page.body)
-	}
 	form := fieldsFrom(page.body)
 	form.Set("action", action)
 	for _, scope := range optional {
-		form.Add("optional_scope", scope)
+		form.Add("sensitive_scope", scope)
 	}
 	return e.post(t, "/consent", form)
 }
 
-func (e *mcpEnv) approveConsent(t *testing.T, location string, optional []string) pageResult {
+func (e *mcpEnv) postWizard(t *testing.T, body, action string, extra url.Values) pageResult {
 	t.Helper()
-	page := e.get(t, location)
-	if strings.Contains(page.body, " checked") {
-		t.Fatalf("consent checkbox was selected %s", page.body)
-	}
-	form := fieldsFrom(page.body)
-	form.Set("action", "approve")
-	for _, scope := range optional {
-		form.Add("optional_scope", scope)
+	form := fieldsFrom(body)
+	form.Set("action", action)
+	for key, values := range extra {
+		form.Del(key)
+		for _, value := range values {
+			form.Add(key, value)
+		}
 	}
 	return e.post(t, "/consent", form)
 }
@@ -481,33 +632,43 @@ func (e *mcpEnv) consentThenOrg(t *testing.T, clientID, state, scope, prompt, or
 		t.Fatalf("expected consent %d %s", start.code, start.location)
 	}
 	page := e.get(t, start.location)
-	if strings.Contains(scope, "token_vault") {
-		assertMCPConsent(t, page.body)
-	}
+	assertMCPWizardStep1(t, page.body)
 	if !strings.Contains(page.body, `name="state" value="`+state+`"`) || !strings.Contains(page.body, `name="resource" value="`+mcpResource+`"`) || !strings.Contains(page.body, `name="code_challenge" value="`) {
 		t.Fatalf("consent dropped oauth fields %s", page.body)
 	}
-	form := fieldsFrom(page.body)
-	form.Set("action", "approve")
-	for _, scope := range optional {
-		form.Add("optional_scope", scope)
+	continued := e.postWizard(t, page.body, "continue", url.Values{"preset": {"minimal"}})
+	if continued.code != http.StatusOK {
+		t.Fatalf("continue %d %s", continued.code, continued.body)
 	}
-	approved := e.post(t, "/consent", form)
-	if approved.code != http.StatusFound || !strings.Contains(approved.location, "/oauth/authorize") {
-		t.Fatalf("approve %d %s", approved.code, approved.location)
+	if !strings.Contains(continued.body, `name="state" value="`+state+`"`) || !strings.Contains(continued.body, `name="resource" value="`+mcpResource+`"`) || !strings.Contains(continued.body, `name="code_challenge" value="`) {
+		t.Fatalf("step 2 dropped oauth fields %s", continued.body)
 	}
-	next := e.get(t, approved.location)
-	if next.code != http.StatusFound || !strings.Contains(next.location, "/organization") {
-		t.Fatalf("expected organization %d %s", next.code, next.location)
+	_ = optional
+	return continued
+}
+
+func (e *mcpEnv) finishWizard(t *testing.T, step2Body, state, orgID string, sensitive []string) issuedToken {
+	t.Helper()
+	step3 := e.postWizard(t, step2Body, "review", url.Values{"organization": {orgID}})
+	if step3.code != http.StatusOK {
+		t.Fatalf("review %d %s", step3.code, step3.body)
 	}
-	orgPage := e.get(t, next.location)
-	if orgPage.code != http.StatusOK {
-		t.Fatalf("organization %d %s", orgPage.code, orgPage.body)
+	if !strings.Contains(step3.body, "Review and authorize") && !strings.Contains(step3.body, "Requested permissions") {
+		t.Fatalf("step 3 %s", step3.body)
 	}
-	if !strings.Contains(orgPage.body, `name="state" value="`+state+`"`) || !strings.Contains(orgPage.body, `name="resource" value="`+mcpResource+`"`) || !strings.Contains(orgPage.body, `name="code_challenge" value="`) {
-		t.Fatalf("organization dropped oauth fields %s", orgPage.body)
+	extra := url.Values{"organization": {orgID}}
+	for _, scope := range sensitive {
+		extra.Add("sensitive_scope", scope)
 	}
-	return orgPage
+	approved := e.postWizard(t, step3.body, "authorize", extra)
+	if approved.code != http.StatusFound || !strings.Contains(approved.location, "organization=") {
+		t.Fatalf("authorize %d %s", approved.code, approved.location)
+	}
+	q := mustParseQuery(t, approved.location)
+	if q.Get("state") != state || q.Get("resource") != mcpResource || q.Get("code_challenge") == "" {
+		t.Fatalf("authorize query %s", approved.location)
+	}
+	return e.exchangeLocation(t, q.Get("client_id"), approved.location, e.verifier)
 }
 
 func (e *mcpEnv) postOrg(t *testing.T, body, action, orgID string) pageResult {
@@ -540,7 +701,7 @@ func (e *mcpEnv) finishOrg(t *testing.T, body, state, orgID string) issuedToken 
 func (e *mcpEnv) issue(t *testing.T, clientID, state, scope, prompt, organization string, optional []string, orgID string) issuedToken {
 	t.Helper()
 	page := e.consentThenOrg(t, clientID, state, scope, prompt, organization, optional)
-	return e.finishOrg(t, page.body, state, orgID)
+	return e.finishWizard(t, page.body, state, orgID, optional)
 }
 
 func (e *mcpEnv) exchangeLocation(t *testing.T, clientID, location, verifier string) issuedToken {
@@ -613,24 +774,49 @@ func (e *mcpEnv) post(t *testing.T, raw string, form url.Values) pageResult {
 	return pageResult{code: resp.StatusCode, body: readAll(t, resp), location: resp.Header.Get("Location")}
 }
 
-func assertMCPConsent(t *testing.T, body string) {
+func assertMCPWizardStep1(t *testing.T, body string) {
 	t.Helper()
-	if !strings.Contains(body, service.TokenVaultLabel) || !strings.Contains(body, service.TokenVaultDescription) {
-		t.Fatalf("token vault copy %s", body)
-	}
-	if !strings.Contains(body, "Custom A") || !strings.Contains(body, "Reads custom records") || !strings.Contains(body, "Read reports") {
-		t.Fatalf("custom labels %s", body)
-	}
-	if strings.Count(body, `name="optional_scope"`) != 3 {
-		t.Fatalf("checkbox count %s", body)
-	}
-	for _, name := range []string{"token_vault", "custom_a", "reports:read"} {
-		if !strings.Contains(body, `value="`+name+`">`) {
-			t.Fatalf("missing checkbox %s in %s", name, body)
+	for _, want := range []string{
+		"Unverified client",
+		"The name and logo were supplied by the client and are not verified by EnvSync.",
+		"Client ID",
+		"Redirect destination",
+		"Redirect URI",
+		"Local redirect",
+		"Minimal",
+		"Read only",
+		"Full access",
+		"Advanced",
+		"You can narrow scopes further, later in the authorization flow.",
+		`value="continue"`,
+		`value="cancel"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %s", want, body)
 		}
 	}
-	if strings.Contains(body, " checked") {
-		t.Fatalf("checkbox started selected %s", body)
+	if strings.Contains(body, "scope_consent") || strings.Contains(body, "All Tenants") {
+		t.Fatalf("forbidden copy %s", body)
+	}
+}
+
+func assertMCPWizardStep3(t *testing.T, body, orgName string) {
+	t.Helper()
+	for _, want := range []string{
+		"Requested permissions",
+		"Edit Permissions",
+		"Access to " + orgName,
+		"Sensitive scopes",
+		"Required",
+		"Access limited to " + orgName,
+		`href="/profile"`,
+		"Atrium → Profile → Applications → Remove",
+		`value="authorize"`,
+		`name="sensitive_scope" value="token_vault"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %s", want, body)
+		}
 	}
 }
 
@@ -647,12 +833,40 @@ func fieldsFrom(body string) url.Values {
 		"csrf_token", "client_id", "redirect_uri", "response_type", "scope", "state", "nonce",
 		"code_challenge", "code_challenge_method", "prompt", "resource", "response_mode",
 		"request", "request_uri", "organization", "requested_actor", "login_hint", "next",
+		"wizard_step", "preset", "base_scopes", "use_raw",
 	} {
 		if value, ok := findInput(body, name); ok {
 			form.Set(name, value)
 		}
 	}
+	addCheckedInputs(form, body, "grant_scope")
+	addCheckedInputs(form, body, "sensitive_scope")
 	return form
+}
+
+func addCheckedInputs(form url.Values, body, name string) {
+	needle := `name="` + name + `" value="`
+	rest := body
+	for {
+		i := strings.Index(rest, needle)
+		if i < 0 {
+			return
+		}
+		rest = rest[i+len(needle):]
+		j := strings.Index(rest, `"`)
+		if j < 0 {
+			return
+		}
+		value := rest[:j]
+		window := rest[j:]
+		if k := strings.Index(window, ">"); k >= 0 {
+			window = window[:k]
+		}
+		if strings.Contains(window, "checked") {
+			form.Add(name, value)
+		}
+		rest = rest[j+1:]
+	}
 }
 
 func inputValue(t *testing.T, body, name string) string {

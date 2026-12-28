@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -231,7 +232,11 @@ func isValidRedirectURL(raw string) bool {
 		return parsed.Hostname() != ""
 	case "http":
 		host := parsed.Hostname()
-		return host == "localhost" || host == "127.0.0.1"
+		if host == "localhost" {
+			return true
+		}
+		ip := net.ParseIP(host)
+		return ip != nil && ip.IsLoopback()
 	default:
 		return false
 	}
@@ -1317,7 +1322,7 @@ func (c *WebController) HandleConsentPage(w http.ResponseWriter, r *http.Request
 	}
 
 	// If PAR, fetch stored params and merge (scope, redirect_uri, etc. are in PAR, not URL)
-	if requestURI := params["request_uri"]; requestURI != "" {
+	if requestURI := params["request_uri"]; requestURI != "" && c.oauthHandler != nil {
 		if par, err := c.oauthHandler.GetPARParams(requestURI); err == nil {
 			for k, v := range par {
 				if params[k] == "" {
@@ -1327,6 +1332,24 @@ func (c *WebController) HandleConsentPage(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	client := (*models.Client)(nil)
+	if c.oauthHandler != nil {
+		client = c.oauthHandler.ConsentClient(params["client_id"])
+	}
+	if service.UsesMCPConsentWizard(client) {
+		email := ""
+		username := session.Username
+		if c.userSvc != nil {
+			if user, err := c.userSvc.GetUser(session.UserID); err == nil && user != nil {
+				email = user.Email
+				if user.Username != "" {
+					username = user.Username
+				}
+			}
+		}
+		c.renderMCPConsent(w, r, params, username, email, client, mcpWizardState{Step: 1, Preset: service.MCPPresetMinimal, OrgID: params["organization"]})
+		return
+	}
 	actorName := ""
 	if id := params["requested_actor"]; id != "" && c.oauthHandler != nil {
 		actorName = c.oauthHandler.ClientName(id)
@@ -1362,6 +1385,22 @@ func (c *WebController) HandleConsent(w http.ResponseWriter, r *http.Request) {
 	if session == nil || !session.Authenticated {
 		http.Redirect(w, r, "/login?"+r.Form.Encode(), http.StatusFound)
 		return
+	}
+
+	if requestURI := params["request_uri"]; requestURI != "" && c.oauthHandler != nil {
+		if par, err := c.oauthHandler.GetPARParams(requestURI); err == nil {
+			for k, v := range par {
+				if params[k] == "" {
+					params[k] = v
+				}
+			}
+		}
+	}
+	if c.oauthHandler != nil {
+		if client := c.oauthHandler.ConsentClient(params["client_id"]); service.UsesMCPConsentWizard(client) {
+			c.handleMCPWizard(w, r, params, client)
+			return
+		}
 	}
 
 	if action == "deny" {

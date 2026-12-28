@@ -805,8 +805,9 @@ func (b *Backup) upsertClient(q database.SQL, client models.Client) error {
 		subject_type, sector_identifier_uri,
 		id_token_encrypted_response_alg, id_token_encrypted_response_enc,
 		userinfo_encrypted_response_alg, userinfo_encrypted_response_enc,
-		created_at, updated_at, org_id, skip_consent, optional_scopes)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		created_at, updated_at, org_id, skip_consent, optional_scopes,
+		logo_uri, client_uri, tos_uri, policy_uri)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET secret = excluded.secret, name = excluded.name,
 		redirect_uris = excluded.redirect_uris, grant_types = excluded.grant_types, scopes = excluded.scopes,
 		token_endpoint_auth_method = excluded.token_endpoint_auth_method,
@@ -828,7 +829,9 @@ func (b *Backup) upsertClient(q database.SQL, client models.Client) error {
 		userinfo_encrypted_response_alg = excluded.userinfo_encrypted_response_alg,
 		userinfo_encrypted_response_enc = excluded.userinfo_encrypted_response_enc,
 		org_id = excluded.org_id, skip_consent = excluded.skip_consent,
-		optional_scopes = excluded.optional_scopes`,
+		optional_scopes = excluded.optional_scopes,
+		logo_uri = excluded.logo_uri, client_uri = excluded.client_uri,
+		tos_uri = excluded.tos_uri, policy_uri = excluded.policy_uri`,
 		client.ID, secret, client.Name, jsonList(client.RedirectURIs), jsonList(client.GrantTypes), jsonList(client.Scopes),
 		client.TokenEndpointAuthMethod, bit(client.DPoPBoundAccessTokens),
 		bit(client.RequirePushedAuthorizationRequests), client.BackchannelTokenDeliveryMode,
@@ -839,7 +842,8 @@ func (b *Backup) upsertClient(q database.SQL, client models.Client) error {
 		subject, client.SectorIdentifierURI,
 		client.IDTokenEncryptedResponseAlg, client.IDTokenEncryptedResponseEnc,
 		client.UserinfoEncryptedResponseAlg, client.UserinfoEncryptedResponseEnc,
-		created, updated, client.OrgID, bit(client.SkipConsent), jsonList(client.OptionalScopes))
+		created, updated, client.OrgID, bit(client.SkipConsent), jsonList(client.OptionalScopes),
+		client.LogoURI, client.ClientURI, client.TOSURI, client.PolicyURI)
 	return err
 }
 

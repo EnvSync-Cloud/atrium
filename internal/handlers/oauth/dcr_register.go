@@ -55,7 +55,7 @@ func dcrRegistered(client *models.Client) bool {
 // Call it before an empty code_challenge_method is defaulted to S256.
 func dcrPKCEProblem(client *models.Client, needsCode bool, challenge, method string) string {
 	defer telemetry.Step("oauth.dcrPKCEProblem")()
-	if !needsCode || !dcrRegistered(client) {
+	if !needsCode || (!dcrRegistered(client) && !cimdRegistered(client)) {
 		return ""
 	}
 	if challenge == "" || method == "" {
