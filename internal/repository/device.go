@@ -3,6 +3,7 @@ package repository
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/bravo68web/atrium/internal/database"
@@ -10,6 +11,10 @@ import (
 	"github.com/bravo68web/atrium/internal/models"
 	"github.com/bravo68web/atrium/internal/telemetry"
 )
+
+// ErrDeviceGrantNotPending is returned when a pending-only device update
+// matches no row (already approved, denied, expired, or missing).
+var ErrDeviceGrantNotPending = errors.New("device grant is not pending")
 
 type DeviceCodeRepository struct {
 	db database.SQL
@@ -70,10 +75,24 @@ func (r *DeviceCodeRepository) GetByUserCode(userCode string) (*models.DeviceCod
 	return scanDevice(r.db.QueryRow(`SELECT `+deviceColumns+` FROM device_codes WHERE user_code = ?`, userCode).Scan)
 }
 
+func pendingUpdate(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrDeviceGrantNotPending
+	}
+	return nil
+}
+
 func (r *DeviceCodeRepository) UpdateStatus(deviceCode, status string) error {
 	defer telemetry.Step("repository.DeviceCodeRepository.UpdateStatus")()
-	_, err := r.db.Exec("UPDATE device_codes SET status = ? WHERE device_code = ?", status, deviceCode)
-	return err
+	res, err := r.db.Exec("UPDATE device_codes SET status = ? WHERE device_code = ? AND status = 'pending'", status, deviceCode)
+	return pendingUpdate(res, err)
 }
 
 func (r *DeviceCodeRepository) SetScopes(deviceCode string, scopes []string) error {
@@ -85,8 +104,8 @@ func (r *DeviceCodeRepository) SetScopes(deviceCode string, scopes []string) err
 	if err != nil {
 		return err
 	}
-	_, err = r.db.Exec(`UPDATE device_codes SET scopes = ? WHERE device_code = ?`, string(raw), deviceCode)
-	return err
+	res, err := r.db.Exec(`UPDATE device_codes SET scopes = ? WHERE device_code = ? AND status = 'pending'`, string(raw), deviceCode)
+	return pendingUpdate(res, err)
 }
 
 func (r *DeviceCodeRepository) Approve(deviceCode, userID, sessionID string, authTime time.Time) error {
@@ -95,7 +114,7 @@ func (r *DeviceCodeRepository) Approve(deviceCode, userID, sessionID string, aut
 	if !authTime.IsZero() {
 		at = authTime
 	}
-	_, err := r.db.Exec(`UPDATE device_codes SET status = 'approved', user_id = ?, session_id = ?, auth_time = ? WHERE device_code = ?`,
+	res, err := r.db.Exec(`UPDATE device_codes SET status = 'approved', user_id = ?, session_id = ?, auth_time = ? WHERE device_code = ? AND status = 'pending'`,
 		userID, sessionID, at, deviceCode)
-	return err
+	return pendingUpdate(res, err)
 }

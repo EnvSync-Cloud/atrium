@@ -115,7 +115,7 @@ The `E2E` GitHub check runs `cd e2e && npm test` on every pull request. Docker m
 |------|----------|--------|
 | Authorization Code + PKCE | `/oauth/authorize` + `/oauth/token` | Working |
 | Client Credentials | `/oauth/token` | Working |
-| Device Code | `/oauth/device` + `/oauth/token` | Working |
+| Device Code | `/oauth/device` + `/oauth/token` | Working. Management `POST /api/devices/approve` binds a pending grant by `user_code` + `user_id`. |
 | CIBA (Poll mode) | `/oauth/bc-authorize` + `/oauth/token` | Working |
 | PAR | `/oauth/par` | Working |
 | Token Introspection | `/oauth/introspect` | Working. Confidential clients only. A client sees its own tokens, tokens whose `resource` is that client, or any token when it is the global management client. |

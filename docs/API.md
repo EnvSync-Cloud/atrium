@@ -304,7 +304,19 @@ GET    /api/tokens
 POST   /api/tokens/{id}/revoke
 GET    /api/refresh-tokens
 POST   /api/refresh-tokens/{id}/revoke
+
+POST   /api/devices/approve
 ```
+
+`POST /api/devices/approve` is a management client-credentials call
+(`scope` contains `management`). Body is JSON
+`{"user_code","user_id"}`. It marks a pending RFC 8628 device grant
+approved for that Atrium user so `POST /oauth/token` with
+`grant_type=urn:ietf:params:oauth:grant-type:device_code` can issue
+tokens. Repeating the same `user_code` and `user_id` returns 200.
+A missing code or user is 404. An expired grant is 400
+`expired_token`. A denied grant, or a grant already approved for a
+different user, is 409. This is not the browser page `POST /device`.
 
 Access-token and refresh-token lists use a public id and omit the
 secret. `POST /oauth/revoke` still takes the bearer the client holds.

@@ -2566,6 +2566,57 @@ paths:
               example:
                 status: denied
 
+  /api/devices/approve:
+    post:
+      tags: [Device, Management]
+      security: [{ bearerAuth: [] }]
+      summary: Approve a pending device grant
+      description: |
+        Management-only approval of an RFC 8628 device authorization grant.
+        Looks up the pending grant by `user_code`, binds it to `user_id`, and
+        marks it approved so `POST /oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code`
+        can issue tokens. Repeating the call for the same user is idempotent.
+      operationId: approveDeviceGrant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_code, user_id]
+              properties:
+                user_code:
+                  type: string
+                  description: User code shown on the device
+                  example: "WDJB-MJHT"
+                user_id:
+                  type: string
+                  description: Atrium user id to bind the grant to
+                  example: "b5c6d7e8-f9a0-1234-5678-9abcdef01234"
+            example:
+              user_code: "WDJB-MJHT"
+              user_id: "b5c6d7e8-f9a0-1234-5678-9abcdef01234"
+      responses:
+        "200":
+          description: Device grant approved
+          content:
+            application/json:
+              example:
+                status: approved
+                user_code: "WDJB-MJHT"
+                user_id: "b5c6d7e8-f9a0-1234-5678-9abcdef01234"
+                client_id: "envsync-cli"
+        "400":
+          description: Missing fields or expired grant
+        "401":
+          description: Management token missing or invalid
+        "403":
+          description: Token is not a management client-credentials token
+        "404":
+          description: User code or user id not found
+        "409":
+          description: Grant was denied or already approved for a different user
+
   # ──────────────────────────────────────────────
   # Device Verification (browser-facing)
   # ──────────────────────────────────────────────
