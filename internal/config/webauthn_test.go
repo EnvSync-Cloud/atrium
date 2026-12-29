@@ -14,6 +14,7 @@ func TestDeriveWebAuthnRP(t *testing.T) {
 		{"http://auth.lvh.me:8080", "http://auth.lvh.me:8080", "lvh.me"},
 		{"http://lvh.me:8080", "http://lvh.me:8080", "lvh.me"},
 		{"https://id.example.com", "https://id.example.com", "id.example.com"},
+		{"https://192.168.1.10:8443", "https://192.168.1.10:8443", ""},
 		{"", "", "localhost"},
 	}
 	for _, tc := range cases {
@@ -97,5 +98,58 @@ func TestValidateWebAuthnRejectsIPRPID(t *testing.T) {
 	cfg.Security.WebAuthn.Origins = []string{"http://127.0.0.1:8080"}
 	if err := ValidateWebAuthn(cfg); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestValidateWebAuthnRejectsQueryRPID(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Security.WebAuthn.Enabled = true
+	cfg.Security.WebAuthn.RPID = "example.com?tenant=1"
+	cfg.Security.WebAuthn.Origins = []string{"https://example.com"}
+	if err := ValidateWebAuthn(cfg); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestParseLANIPIssuerDisablesWebAuthn(t *testing.T) {
+	cfg, err := Parse([]byte("security:\n  issuer: https://192.168.1.10:8443\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Security.WebAuthn.Enabled {
+		t.Fatal("expected webauthn disabled for an unsupported derived RP ID")
+	}
+}
+
+func TestParseRejectsExplicitIPRPID(t *testing.T) {
+	_, err := Parse([]byte(`security:
+  issuer: https://192.168.1.10:8443
+  webauthn:
+    enabled: true
+    rp_id: 192.168.1.10
+    origins:
+      - https://192.168.1.10:8443
+`))
+	if err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestParseLANIPIssuerKeepsExplicitDomainRPID(t *testing.T) {
+	cfg, err := Parse([]byte(`security:
+  issuer: https://192.168.1.10:8443
+  webauthn:
+    rp_id: example.com
+    origins:
+      - https://app.example.com
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Security.WebAuthn.Enabled {
+		t.Fatal("expected webauthn enabled")
+	}
+	if cfg.Security.WebAuthn.RPID != "example.com" {
+		t.Fatalf("rp_id %q", cfg.Security.WebAuthn.RPID)
 	}
 }

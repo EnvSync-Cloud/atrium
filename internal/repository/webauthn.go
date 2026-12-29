@@ -95,8 +95,9 @@ func (r *WebAuthnRepository) Delete(userID, id string) error {
 
 func (r *WebAuthnRepository) UpdateUsage(id string, signCount uint32, backupState, cloneWarning bool, usedAt time.Time) error {
 	defer telemetry.Step("repository.WebAuthnRepository.UpdateUsage")()
-	_, err := r.db.Exec(`UPDATE webauthn_credentials SET sign_count = ?, backup_state = ?, clone_warning = ?, last_used_at = ? WHERE id = ?`,
-		int64(signCount), boolInt(backupState), boolInt(cloneWarning), usedAt, id)
+	next := int64(signCount)
+	_, err := r.db.Exec(`UPDATE webauthn_credentials SET sign_count = CASE WHEN ? > sign_count THEN ? ELSE sign_count END, backup_state = ?, clone_warning = ?, last_used_at = ? WHERE id = ?`,
+		next, next, boolInt(backupState), boolInt(cloneWarning), usedAt, id)
 	return err
 }
 

@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS webauthn_credentials (
 	user_id TEXT NOT NULL,
 	credential_id TEXT NOT NULL UNIQUE,
 	public_key TEXT NOT NULL,
-	sign_count INTEGER NOT NULL DEFAULT 0,
+	sign_count BIGINT NOT NULL DEFAULT 0,
 	transports TEXT NOT NULL DEFAULT '',
 	aaguid TEXT NOT NULL DEFAULT '',
 	backup_eligible INTEGER NOT NULL DEFAULT 0,

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -177,29 +178,30 @@ func (s *WebAuthnService) BeginLogin(username string, conditional bool) (*Passke
 	}
 	username = strings.TrimSpace(username)
 	opts := []webauthn.LoginOption{
-		webauthn.WithUserVerification(protocol.VerificationPreferred),
+		webauthn.WithUserVerification(protocol.VerificationRequired),
 	}
 	mediation := protocol.MediationDefault
 	if conditional {
 		mediation = protocol.MediationConditional
 	}
-	if username != "" && s.users != nil {
-		if user, err := s.users.FindByLogin(username); err == nil && user != nil && !user.Disabled {
-			wu, loadErr := s.webUser(user)
-			if loadErr == nil && len(wu.WebAuthnCredentials()) > 0 {
-				assertion, session, beginErr := s.wa.BeginMediatedLogin(wu, mediation, opts...)
-				if beginErr != nil {
-					return nil, beginErr
-				}
-				return s.storeBegin(webAuthnPurposeAuthenticate, user.ID, assertion, session)
-			}
-		}
-	}
+	// Always emit discoverable options so an identifier does not reveal whether
+	// an enabled, passkey-enrolled account exists. Bind the session to the user
+	// when the identifier matches so email-first finish still requires that account.
 	assertion, session, err := s.wa.BeginDiscoverableMediatedLogin(mediation, opts...)
 	if err != nil {
 		return nil, err
 	}
-	return s.storeBegin(webAuthnPurposeAuthenticate, "", assertion, session)
+	userID := ""
+	if username != "" && s.users != nil {
+		if user, findErr := s.users.FindByLogin(username); findErr == nil && user != nil && !user.Disabled {
+			wu, loadErr := s.webUser(user)
+			if loadErr == nil && len(wu.WebAuthnCredentials()) > 0 {
+				session.UserID = []byte(user.ID)
+				userID = user.ID
+			}
+		}
+	}
+	return s.storeBegin(webAuthnPurposeAuthenticate, userID, assertion, session)
 }
 
 func (s *WebAuthnService) FinishLogin(challengeID string, credentialJSON []byte) (*models.User, error) {
@@ -249,6 +251,9 @@ func (s *WebAuthnService) FinishLogin(challengeID string, credentialJSON []byte)
 	if cred == nil {
 		return nil, ErrWebAuthnUnknown
 	}
+	if !parsed.Response.AuthenticatorData.Flags.UserVerified() {
+		return nil, fmt.Errorf("%w: user verification required", ErrWebAuthnCredential)
+	}
 	if cred.Authenticator.CloneWarning {
 		return nil, ErrWebAuthnClone
 	}
@@ -284,14 +289,7 @@ func (s *WebAuthnService) Rename(userID, id, name string) error {
 	if err := s.require(); err != nil {
 		return err
 	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = "Passkey"
-	}
-	if len(name) > 64 {
-		name = name[:64]
-	}
-	return s.repo.Rename(userID, id, name)
+	return s.repo.Rename(userID, id, clipPasskeyName(name))
 }
 
 func (s *WebAuthnService) Delete(userID, id string) error {
@@ -412,14 +410,26 @@ func (u *webAuthnUser) WebAuthnCredentials() []webauthn.Credential {
 	return u.creds
 }
 
-func storedFromCredential(userID, name string, cred *webauthn.Credential) *models.WebAuthnCredential {
+func clipPasskeyName(name string) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		name = "Passkey"
+		return "Passkey"
 	}
-	if len(name) > 64 {
-		name = name[:64]
+	if len(name) <= 64 {
+		return name
 	}
+	name = name[:64]
+	for len(name) > 0 && !utf8.ValidString(name) {
+		name = name[:len(name)-1]
+	}
+	if name == "" {
+		return "Passkey"
+	}
+	return name
+}
+
+func storedFromCredential(userID, name string, cred *webauthn.Credential) *models.WebAuthnCredential {
+	name = clipPasskeyName(name)
 	transports := make([]string, 0, len(cred.Transport))
 	for _, t := range cred.Transport {
 		transports = append(transports, string(t))

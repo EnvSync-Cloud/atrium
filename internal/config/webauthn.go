@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/go-webauthn/webauthn/protocol"
 )
 
 // WebAuthnConfig is the WebAuthn / passkey relying party.
@@ -38,8 +40,15 @@ func (c *Config) normalizeWebAuthn() {
 		issuer = strings.TrimRight(strings.TrimSpace(c.OIDC.Issuer), "/")
 	}
 	origin, rpID := deriveWebAuthnRP(issuer)
-	if strings.TrimSpace(w.RPID) == "" {
-		w.RPID = rpID
+	w.RPID = strings.TrimSpace(w.RPID)
+	if w.RPID == "" {
+		if rpID == "" {
+			// Non-loopback IP issuers cannot be an RP ID. Leave passkeys off so
+			// legacy issuer-only configs still start; an explicit IP rp_id is rejected later.
+			w.Enabled = false
+		} else {
+			w.RPID = rpID
+		}
 	}
 	if len(w.Origins) == 0 && origin != "" {
 		w.Origins = []string{origin}
@@ -64,7 +73,8 @@ func (c *Config) normalizeWebAuthn() {
 }
 
 // deriveWebAuthnRP returns the default origin and RP ID for an issuer URL.
-// IP issuers use RP ID localhost because WebAuthn forbids IP addresses as RP IDs.
+// Loopback IP issuers use RP ID localhost. Other IP hosts return an empty RP ID
+// because WebAuthn forbids IP addresses as RP IDs.
 func deriveWebAuthnRP(issuer string) (origin, rpID string) {
 	issuer = strings.TrimSpace(issuer)
 	if issuer == "" {
@@ -82,7 +92,11 @@ func deriveWebAuthnRP(issuer string) (origin, rpID string) {
 	case host == "lvh.me" || strings.HasSuffix(host, ".lvh.me"):
 		rpID = "lvh.me"
 	default:
-		rpID = host
+		if net.ParseIP(host) != nil {
+			rpID = ""
+		} else {
+			rpID = host
+		}
 	}
 	return origin, rpID
 }
@@ -117,7 +131,7 @@ func ValidateWebAuthn(c *Config) error {
 	if ip := net.ParseIP(rpID); ip != nil {
 		return fmt.Errorf("security.webauthn.rp_id must be a domain, not an IP address")
 	}
-	if strings.Contains(rpID, ":") || strings.Contains(rpID, "/") {
+	if err := protocol.ValidateRPID(rpID); err != nil {
 		return fmt.Errorf("security.webauthn.rp_id must be a registrable domain")
 	}
 	if len(c.Security.WebAuthn.Origins) == 0 {

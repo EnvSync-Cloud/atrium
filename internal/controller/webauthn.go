@@ -145,11 +145,14 @@ func (c *WebController) HandlePasskeyLoginFinish(w http.ResponseWriter, r *http.
 
 func (c *WebController) finishPasskeyLogin(w http.ResponseWriter, r *http.Request, user *models.User, params map[string]string) {
 	defer telemetry.Step("controller.WebController.finishPasskeyLogin")()
+	if c.oauthHandler != nil {
+		if err := c.oauthHandler.SetSessionRequest(w, r, user.ID, user.Username, true); err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "Could not create a session")
+			return
+		}
+	}
 	if c.account != nil {
 		c.account.Record(user, r, true, true)
-	}
-	if c.oauthHandler != nil {
-		c.oauthHandler.SetSessionRequest(w, r, user.ID, user.Username, true)
 	}
 	if params == nil {
 		params = map[string]string{}
@@ -172,6 +175,18 @@ func (c *AccountController) SetWebAuthn(svc *service.WebAuthnService) {
 
 func (c *AccountController) passkeysOn() bool {
 	return c != nil && c.webauthn != nil && c.webauthn.Enabled()
+}
+
+func (c *AccountController) mfaBlocksPasskeys(session *oauth.Session) bool {
+	return c != nil && c.cfg != nil && c.cfg.Security.MFA.Required && session != nil && !session.MFAVerified
+}
+
+func (c *AccountController) rejectPasskeyMFA(w http.ResponseWriter, session *oauth.Session) bool {
+	if !c.mfaBlocksPasskeys(session) {
+		return false
+	}
+	writeError(w, http.StatusForbidden, "mfa_required", "Complete MFA before managing passkeys")
+	return true
 }
 
 func (c *AccountController) HandleListMyPasskeys(w http.ResponseWriter, r *http.Request) {
@@ -198,6 +213,9 @@ func (c *AccountController) HandleMyPasskeyRegisterBegin(w http.ResponseWriter, 
 	if !ok {
 		return
 	}
+	if c.rejectPasskeyMFA(w, c.browserSession(r)) {
+		return
+	}
 	if !c.passkeysOn() {
 		writeError(w, http.StatusNotFound, "not_found", "Passkeys are disabled")
 		return
@@ -214,6 +232,9 @@ func (c *AccountController) HandleMyPasskeyRegisterFinish(w http.ResponseWriter,
 	defer telemetry.Step("controller.AccountController.HandleMyPasskeyRegisterFinish")()
 	user, ok := c.caller(w, r)
 	if !ok {
+		return
+	}
+	if c.rejectPasskeyMFA(w, c.browserSession(r)) {
 		return
 	}
 	if !c.passkeysOn() {
@@ -289,6 +310,9 @@ func (c *AccountController) HandleProfilePasskeyBegin(w http.ResponseWriter, r *
 		writeError(w, http.StatusUnauthorized, "login_required", "Sign in required")
 		return
 	}
+	if c.rejectPasskeyMFA(w, session) {
+		return
+	}
 	if !csrfOK(r) {
 		rejectCSRF(w)
 		return
@@ -315,6 +339,9 @@ func (c *AccountController) HandleProfilePasskeyFinish(w http.ResponseWriter, r 
 	session := c.browserSession(r)
 	if session == nil {
 		writeError(w, http.StatusUnauthorized, "login_required", "Sign in required")
+		return
+	}
+	if c.rejectPasskeyMFA(w, session) {
 		return
 	}
 	if !csrfOK(r) {
@@ -346,6 +373,9 @@ func (c *AccountController) HandleProfilePasskeyFinish(w http.ResponseWriter, r 
 func (c *AccountController) HandleProfilePasskeyRename(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.AccountController.HandleProfilePasskeyRename")()
 	c.postProfile(w, r, func(session *oauth.Session) (string, string) {
+		if c.mfaBlocksPasskeys(session) {
+			return "", "Complete MFA before managing passkeys"
+		}
 		if !c.passkeysOn() {
 			return "", "Passkeys are disabled"
 		}
@@ -364,6 +394,9 @@ func (c *AccountController) HandleProfilePasskeyRename(w http.ResponseWriter, r 
 func (c *AccountController) HandleProfilePasskeyDelete(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.AccountController.HandleProfilePasskeyDelete")()
 	c.postProfile(w, r, func(session *oauth.Session) (string, string) {
+		if c.mfaBlocksPasskeys(session) {
+			return "", "Complete MFA before managing passkeys"
+		}
 		if !c.passkeysOn() {
 			return "", "Passkeys are disabled"
 		}

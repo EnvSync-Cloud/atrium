@@ -101,6 +101,16 @@ func TestWebAuthnRegisterLoginReplaySignCountAndDelete(t *testing.T) {
 		t.Fatalf("login begin %d %s", assertBegin.Status, assertBegin.Raw)
 	}
 	loginBegin := decodeBeginBytes(t, assertBegin.Raw)
+	var loginPK map[string]any
+	if err := json.Unmarshal(loginBegin.PublicKey, &loginPK); err != nil {
+		t.Fatal(err)
+	}
+	if creds, ok := loginPK["allowCredentials"]; ok {
+		list, _ := creds.([]any)
+		if len(list) != 0 {
+			t.Fatalf("login options leaked credentials: %s", loginBegin.PublicKey)
+		}
+	}
 	assertionOpts, err := virtualwebauthn.ParseAssertionOptions(string(loginBegin.PublicKey))
 	if err != nil {
 		t.Fatalf("assertion options: %v %s", err, loginBegin.PublicKey)
@@ -117,7 +127,8 @@ func TestWebAuthnRegisterLoginReplaySignCountAndDelete(t *testing.T) {
 	if err := json.Unmarshal(loginFinish.Raw, &finished); err != nil {
 		t.Fatal(err)
 	}
-	if finished["status"] != "ok" || finished["redirect_to"] == "" {
+	redirectTo, ok := finished["redirect_to"].(string)
+	if finished["status"] != "ok" || !ok || redirectTo == "" {
 		t.Fatalf("login finish body %v", finished)
 	}
 	if !hasCookie(browser, base, "session_id") {
