@@ -53,8 +53,9 @@ func NewWebAuthnService(repo *repository.WebAuthnRepository, users *UserService,
 		RPOrigins:             cfg.Security.WebAuthn.Origins,
 		AttestationPreference: protocol.PreferNoAttestation,
 		AuthenticatorSelection: protocol.AuthenticatorSelection{
-			ResidentKey:      protocol.ResidentKeyRequirementPreferred,
-			UserVerification: protocol.VerificationPreferred,
+			ResidentKey:        protocol.ResidentKeyRequirementRequired,
+			RequireResidentKey: protocol.ResidentKeyRequired(),
+			UserVerification:   protocol.VerificationRequired,
 		},
 	})
 	if err != nil {
@@ -130,7 +131,7 @@ func (s *WebAuthnService) BeginRegistration(user *models.User) (*PasskeyBeginRes
 		return nil, err
 	}
 	creation, session, err := s.wa.BeginRegistration(wu,
-		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementPreferred),
+		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
 		webauthn.WithExclusions(webauthn.Credentials(wu.WebAuthnCredentials()).CredentialDescriptors()),
 	)
 	if err != nil {
@@ -162,6 +163,9 @@ func (s *WebAuthnService) FinishRegistration(user *models.User, challengeID, nam
 	cred, err := s.wa.CreateCredential(wu, *session, parsed)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrWebAuthnCredential, err.Error())
+	}
+	if !parsed.Response.AttestationObject.AuthData.Flags.UserVerified() {
+		return nil, fmt.Errorf("%w: user verification required", ErrWebAuthnCredential)
 	}
 	stored := storedFromCredential(user.ID, name, cred)
 	if err := s.repo.Insert(stored); err != nil {

@@ -177,12 +177,15 @@ func (c *AccountController) passkeysOn() bool {
 	return c != nil && c.webauthn != nil && c.webauthn.Enabled()
 }
 
-func (c *AccountController) mfaBlocksPasskeys(session *oauth.Session) bool {
-	return c != nil && c.cfg != nil && c.cfg.Security.MFA.Required && session != nil && !session.MFAVerified
+func (c *AccountController) mfaBlocksPasskeys(session *oauth.Session, userID string) bool {
+	if c == nil || c.cfg == nil || !c.cfg.Security.MFA.Required {
+		return false
+	}
+	return session == nil || !session.MFAVerified || session.UserID != userID
 }
 
-func (c *AccountController) rejectPasskeyMFA(w http.ResponseWriter, session *oauth.Session) bool {
-	if !c.mfaBlocksPasskeys(session) {
+func (c *AccountController) rejectPasskeyMFA(w http.ResponseWriter, session *oauth.Session, userID string) bool {
+	if !c.mfaBlocksPasskeys(session, userID) {
 		return false
 	}
 	writeError(w, http.StatusForbidden, "mfa_required", "Complete MFA before managing passkeys")
@@ -213,7 +216,7 @@ func (c *AccountController) HandleMyPasskeyRegisterBegin(w http.ResponseWriter, 
 	if !ok {
 		return
 	}
-	if c.rejectPasskeyMFA(w, c.browserSession(r)) {
+	if c.rejectPasskeyMFA(w, c.browserSession(r), user.ID) {
 		return
 	}
 	if !c.passkeysOn() {
@@ -234,7 +237,7 @@ func (c *AccountController) HandleMyPasskeyRegisterFinish(w http.ResponseWriter,
 	if !ok {
 		return
 	}
-	if c.rejectPasskeyMFA(w, c.browserSession(r)) {
+	if c.rejectPasskeyMFA(w, c.browserSession(r), user.ID) {
 		return
 	}
 	if !c.passkeysOn() {
@@ -310,7 +313,7 @@ func (c *AccountController) HandleProfilePasskeyBegin(w http.ResponseWriter, r *
 		writeError(w, http.StatusUnauthorized, "login_required", "Sign in required")
 		return
 	}
-	if c.rejectPasskeyMFA(w, session) {
+	if c.rejectPasskeyMFA(w, session, session.UserID) {
 		return
 	}
 	if !csrfOK(r) {
@@ -341,7 +344,7 @@ func (c *AccountController) HandleProfilePasskeyFinish(w http.ResponseWriter, r 
 		writeError(w, http.StatusUnauthorized, "login_required", "Sign in required")
 		return
 	}
-	if c.rejectPasskeyMFA(w, session) {
+	if c.rejectPasskeyMFA(w, session, session.UserID) {
 		return
 	}
 	if !csrfOK(r) {
@@ -373,7 +376,7 @@ func (c *AccountController) HandleProfilePasskeyFinish(w http.ResponseWriter, r 
 func (c *AccountController) HandleProfilePasskeyRename(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.AccountController.HandleProfilePasskeyRename")()
 	c.postProfile(w, r, func(session *oauth.Session) (string, string) {
-		if c.mfaBlocksPasskeys(session) {
+		if c.mfaBlocksPasskeys(session, session.UserID) {
 			return "", "Complete MFA before managing passkeys"
 		}
 		if !c.passkeysOn() {
@@ -394,7 +397,7 @@ func (c *AccountController) HandleProfilePasskeyRename(w http.ResponseWriter, r 
 func (c *AccountController) HandleProfilePasskeyDelete(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.AccountController.HandleProfilePasskeyDelete")()
 	c.postProfile(w, r, func(session *oauth.Session) (string, string) {
-		if c.mfaBlocksPasskeys(session) {
+		if c.mfaBlocksPasskeys(session, session.UserID) {
 			return "", "Complete MFA before managing passkeys"
 		}
 		if !c.passkeysOn() {

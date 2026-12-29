@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -59,6 +60,7 @@ func TestWebAuthnRegisterLoginReplaySignCountAndDelete(t *testing.T) {
 	if attestationOpts.UserID != userID {
 		t.Fatalf("user handle %q want %q", attestationOpts.UserID, userID)
 	}
+	assertRegistrationCeremony(t, begin.PublicKey)
 	attestation := virtualwebauthn.CreateAttestationResponse(rp, authenticator, cred, *attestationOpts)
 	created := apiObject(t, http.MethodPost, base+"/api/users/"+userID+"/passkeys/register/finish", mgmt, map[string]any{
 		"challenge_id": begin.ChallengeID,
@@ -219,6 +221,77 @@ func TestWebAuthnDisabled(t *testing.T) {
 	}
 }
 
+func TestWebAuthnRegistrationRejectsMissingUserVerification(t *testing.T) {
+	ts := setupBound(t, nil)
+	base := ts.URL
+	mgmt := managementAccessToken(t, base)
+	user := apiObject(t, http.MethodPost, base+"/api/users", mgmt, map[string]any{
+		"username": "passkey-uv",
+		"password": "correct horse",
+	}, http.StatusCreated)
+	userID, _ := user["id"].(string)
+	rp := virtualwebauthn.RelyingParty{Name: "Atrium", ID: "localhost", Origin: base}
+	authenticator := virtualwebauthn.NewAuthenticatorWithOptions(virtualwebauthn.AuthenticatorOptions{
+		UserHandle:      []byte(userID),
+		UserNotVerified: true,
+	})
+	cred := virtualwebauthn.NewCredential(virtualwebauthn.KeyTypeEC2)
+	beginRaw := apiObject(t, http.MethodPost, base+"/api/users/"+userID+"/passkeys/register/begin", mgmt, map[string]any{}, http.StatusOK)
+	begin := decodeBegin(t, beginRaw)
+	opts, err := virtualwebauthn.ParseAttestationOptions(string(begin.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	attestation := virtualwebauthn.CreateAttestationResponse(rp, authenticator, cred, *opts)
+	status, raw := apiCall(t, http.MethodPost, base+"/api/users/"+userID+"/passkeys/register/finish", mgmt, map[string]any{
+		"challenge_id": begin.ChallengeID,
+		"name":         "Touch only",
+		"credential":   asJSON(t, attestation),
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("unverified enroll %d %s", status, raw)
+	}
+}
+
+func TestWebAuthnAccountRegisterRequiresMFAWhenRequired(t *testing.T) {
+	ts := setupBound(t, func(cfg *config.Config) {
+		cfg.Security.MFA.Required = true
+	})
+	base := ts.URL
+	mgmt := managementAccessToken(t, base)
+	if apiObject(t, http.MethodPost, base+"/api/users", mgmt, map[string]any{
+		"username": "passkey-mfa",
+		"password": "correct horse",
+		"email":    "passkey-mfa@example.com",
+	}, http.StatusCreated)["id"] == "" {
+		t.Fatal("user")
+	}
+	client := createAPIClient(t, base, mgmt, map[string]any{
+		"name":                       "Notes",
+		"redirect_uris":              []string{"https://app.example/cb"},
+		"grant_types":                []string{"password", "refresh_token"},
+		"scopes":                     []string{"openid"},
+		"token_endpoint_auth_method": "client_secret_basic",
+	})
+	granted, grantBody := postForm(t, base+"/oauth/token", client["id"].(string), client["secret"].(string), url.Values{
+		"grant_type": {"password"},
+		"username":   {"passkey-mfa"},
+		"password":   {"correct horse"},
+		"scope":      {"openid"},
+	})
+	if granted != http.StatusOK {
+		t.Fatalf("grant %d %v", granted, grantBody)
+	}
+	userToken := grantBody["access_token"].(string)
+	status, raw := apiCall(t, http.MethodPost, base+"/api/me/passkeys/register/begin", userToken, map[string]any{})
+	if status != http.StatusForbidden {
+		t.Fatalf("bearer begin %d %s", status, raw)
+	}
+	if !strings.Contains(string(raw), "mfa_required") {
+		t.Fatalf("bearer begin body %s", raw)
+	}
+}
+
 func TestWebAuthnCSRFRequired(t *testing.T) {
 	ts := setupBound(t, nil)
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/login/passkey/begin", strings.NewReader(`{}`))
@@ -243,6 +316,21 @@ func asJSON(t *testing.T, raw string) any {
 		t.Fatal(err)
 	}
 	return value
+}
+
+func assertRegistrationCeremony(t *testing.T, publicKey json.RawMessage) {
+	t.Helper()
+	var pk map[string]any
+	if err := json.Unmarshal(publicKey, &pk); err != nil {
+		t.Fatal(err)
+	}
+	sel, _ := pk["authenticatorSelection"].(map[string]any)
+	if sel["residentKey"] != "required" {
+		t.Fatalf("residentKey %v", sel["residentKey"])
+	}
+	if sel["userVerification"] != "required" {
+		t.Fatalf("userVerification %v", sel["userVerification"])
+	}
 }
 
 func decodeBegin(t *testing.T, body map[string]any) passkeyBegin {

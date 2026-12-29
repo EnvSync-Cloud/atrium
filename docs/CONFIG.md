@@ -524,8 +524,11 @@ An IP issuer also adds a `localhost` origin. WebAuthn ceremonies work only on
 `localhost`, because the RP ID is `localhost`. Other IP issuers leave passkeys
 disabled until `rp_id` is set to a domain. `rp_id` cannot be an IP address.
 `challenge_ttl` defaults to 5m. Set `origins` explicitly when the browser origin
-is not the issuer (for example `http://app.lvh.me:8001` next to
-`http://auth.lvh.me:8080`).
+is not the issuer (for example `https://app.lvh.me:8001` next to
+`https://auth.lvh.me:8080`). Keep `http://localhost` for local HTTP use.
+Enrollment requires a discoverable (resident) credential and user verification,
+matching passkey sign-in. Sign in with a password to replace a passkey that is
+not discoverable.
 
 `log.format` is `text` or `json`. Leave it empty for a text line on
 stderr. `json` prints one JSON object per record.
