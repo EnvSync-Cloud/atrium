@@ -115,8 +115,16 @@ export function UserDetail() {
   const [consents, setConsents] = useState<{ client_id: string; scopes: string[]; granted_at: string }[]>([])
   const [orgs, setOrgs] = useState<{ id: string; name: string; slug: string }[]>([])
   const [mfa, setMfa] = useState(false)
+  const [passkeys, setPasskeys] = useState<{ id: string; name: string; created_at: string; last_used_at?: string }[]>([])
+  const [passkeysError, setPasskeysError] = useState('')
   const [attrs, setAttrs] = useState<Bag[]>([])
   const [metaBag, setMetaBag] = useState<Bag[]>([])
+
+  const loadPasskeys = () => {
+    api<{ id: string; name: string; created_at: string; last_used_at?: string }[]>(`/dashboard/api/users/${id}/passkeys`)
+      .then((rows) => { setPasskeys(rows); setPasskeysError('') })
+      .catch((err) => { setPasskeys([]); setPasskeysError(errText(err)) })
+  }
 
   const load = () => {
     api<User>(`/dashboard/api/users/${id}`).then((row) => { setUser(row); setAttrs(bagToRows(row.attributes)); setMetaBag(bagToRows(row.user_metadata)) }).catch((err) => message.error(errText(err)))
@@ -126,6 +134,7 @@ export function UserDetail() {
     api<{ id: string; name: string }[]>('/dashboard/api/roles').then(setRoles).catch(() => undefined)
     api<typeof consents>(`/dashboard/api/consents?user_id=${encodeURIComponent(id)}`).then(setConsents).catch(() => setConsents([]))
     api<{ mfa_enabled: boolean }>(`/dashboard/api/users/${id}/mfa/status`).then((row) => setMfa(row.mfa_enabled)).catch(() => undefined)
+    loadPasskeys()
     if (meta.org_enabled) {
       api<typeof orgs>(`/dashboard/api/users/${id}/organizations`).then(setOrgs).catch(() => setOrgs([]))
       api<{ id: string; name: string }[]>('/dashboard/api/orgs').then(setOrgChoices).catch(() => setOrgChoices([]))
@@ -237,6 +246,30 @@ export function UserDetail() {
                 await api(`/dashboard/api/users/${id}/mfa/disable`, { method: 'POST', body: '{}' })
                 setMfa(false)
               }}>Disable MFA</Button>}
+              <Typography.Paragraph style={{ marginTop: 16 }}>Passkeys on this server are {meta.webauthn_enabled ? 'enabled' : 'off'} (<Typography.Text code>security.webauthn.enabled</Typography.Text>).</Typography.Paragraph>
+              {passkeysError && (
+                <div style={{ marginBottom: 12 }}>
+                  <Typography.Paragraph type="danger">{passkeysError}</Typography.Paragraph>
+                  <Button onClick={loadPasskeys}>Retry</Button>
+                </div>
+              )}
+              {(!passkeysError || passkeys.length > 0) && (
+              <Table size="small" rowKey="id" dataSource={passkeys} pagination={false}
+                locale={{ emptyText: 'No passkeys enrolled' }}
+                columns={[
+                  { title: 'Name', dataIndex: 'name' },
+                  { title: 'Created', dataIndex: 'created_at' },
+                  { title: 'Last used', dataIndex: 'last_used_at' },
+                  { title: '', render: (_, row) => <Button size="small" danger onClick={async () => {
+                    if (!(await confirmName(user.username, `Revoke ${row.name}?`))) return
+                    try {
+                      await api(`/dashboard/api/users/${id}/passkeys/${row.id}`, { method: 'DELETE' })
+                      load()
+                    } catch (err) { message.error(errText(err)) }
+                  }}>Revoke</Button> },
+                ]}
+              />
+              )}
             </div>
           ),
         },

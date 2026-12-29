@@ -7,6 +7,12 @@ database:
 security:
   issuer: http://localhost:8080
   data_key: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+  webauthn:
+    enabled: true
+    rp_id: ""
+    rp_display_name: ""
+    origins: []
+    challenge_ttl: 5m
 smtp:
   enabled: true
   host: mailpit

@@ -67,7 +67,9 @@ func TestProfileKeepsTheCurrentSessionAndChecksSecrets(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	sign := httptest.NewRecorder()
-	oauthH.SetSessionRequest(sign, httptest.NewRequest(http.MethodGet, ts.URL+"/", nil), user.ID, user.Username, true)
+	if err := oauthH.SetSessionRequest(sign, httptest.NewRequest(http.MethodGet, ts.URL+"/", nil), user.ID, user.Username, true); err != nil {
+		t.Fatal(err)
+	}
 	base, _ := url.Parse(ts.URL)
 	jar.SetCookies(base, sign.Result().Cookies())
 

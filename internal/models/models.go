@@ -190,6 +190,36 @@ type LoginEvent struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// WebAuthnCredential is one passkey enrolled for a user.
+// PublicKey is omitted from JSON responses.
+type WebAuthnCredential struct {
+	ID             string     `json:"id"`
+	UserID         string     `json:"user_id"`
+	CredentialID   string     `json:"credential_id"`
+	PublicKey      string     `json:"-"`
+	SignCount      uint32     `json:"sign_count"`
+	Transports     string     `json:"transports,omitempty"`
+	AAGUID         string     `json:"aaguid,omitempty"`
+	BackupEligible bool       `json:"backup_eligible"`
+	BackupState    bool       `json:"backup_state"`
+	CloneWarning   bool       `json:"clone_warning,omitempty"`
+	FriendlyName   string     `json:"name"`
+	CreatedAt      time.Time  `json:"created_at"`
+	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
+}
+
+// WebAuthnChallenge is a single-use ceremony session.
+type WebAuthnChallenge struct {
+	ID          string    `json:"id"`
+	UserID      string    `json:"user_id,omitempty"`
+	Purpose     string    `json:"purpose"`
+	Challenge   string    `json:"challenge"`
+	SessionJSON string    `json:"-"`
+	Used        bool      `json:"used"`
+	CreatedAt   time.Time `json:"created_at"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
 type PushedAuthRequest struct {
 	RequestURI    string    `json:"request_uri"`
 	ClientID      string    `json:"client_id"`

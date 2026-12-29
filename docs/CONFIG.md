@@ -129,6 +129,12 @@ security:
     issuer: Atrium
     digits: 6
     period: 30
+  webauthn:
+    enabled: true
+    rp_id: ""
+    rp_display_name: ""
+    origins: []
+    challenge_ttl: 5m
   mtls:
     enabled: false
     cert_binding: false
@@ -510,6 +516,19 @@ defaults on a public issuer.
 
 `security.dpop.proof_lifetime` and `nonce_lifetime` are seconds, not Go
 durations. `security.mfa.period` is the TOTP step in seconds.
+
+`security.webauthn.enabled` defaults to true. Empty `rp_id`,
+`rp_display_name`, and `origins` are filled from the issuer: the RP ID is
+the hostname (`localhost` for `127.0.0.1` / `::1`, `lvh.me` for `*.lvh.me`).
+An IP issuer also adds a `localhost` origin. WebAuthn ceremonies work only on
+`localhost`, because the RP ID is `localhost`. Other IP issuers leave passkeys
+disabled until `rp_id` is set to a domain. `rp_id` cannot be an IP address.
+`challenge_ttl` defaults to 5m. Set `origins` explicitly when the browser origin
+is not the issuer (for example `https://app.lvh.me:8001` next to
+`https://auth.lvh.me:8080`). Keep `http://localhost` for local HTTP use.
+Enrollment requires a discoverable (resident) credential and user verification,
+matching passkey sign-in. Sign in with a password to replace a passkey that is
+not discoverable.
 
 `log.format` is `text` or `json`. Leave it empty for a text line on
 stderr. `json` prints one JSON object per record.

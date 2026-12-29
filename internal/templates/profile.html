@@ -29,6 +29,95 @@
         <button type="submit">Update password</button>
     </form>
 
+    {{if .PasskeyEnabled}}
+    <h2 class="apps">Passkeys</h2>
+    {{if .Passkeys}}
+    <div class="account-list">
+        {{range .Passkeys}}
+        <div class="account-row">
+            <span class="org-copy"><strong>{{.Name}}</strong><span>{{.CreatedAt.UTC.Format "2 Jan 2006"}}{{if .LastUsedAt}} · last used {{.LastUsedAt.UTC.Format "2 Jan 2006"}}{{end}}</span></span>
+            <form method="POST" action="/profile/passkeys/rename">
+                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                <input type="hidden" name="passkey_id" value="{{.ID}}">
+                <input name="name" value="{{.Name}}" aria-label="Passkey name" required>
+                <button type="submit">Rename</button>
+            </form>
+            <form method="POST" action="/profile/passkeys/delete">
+                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                <input type="hidden" name="passkey_id" value="{{.ID}}">
+                <button type="submit" class="btn-deny">Remove</button>
+            </form>
+        </div>
+        {{end}}
+    </div>
+    {{else}}
+    <p class="lede">No passkeys are enrolled on this account.</p>
+    {{end}}
+    <p class="passkey-status" id="passkey-enroll-status" hidden></p>
+    <button type="button" id="passkey-enroll">Add a passkey</button>
+    <script>
+    (function(){
+      function b64urlToBuf(v){
+        v=(v||"").replace(/-/g,"+").replace(/_/g,"/");
+        while(v.length%4) v+="=";
+        var bin=atob(v);
+        var out=new Uint8Array(bin.length);
+        for(var i=0;i<bin.length;i++) out[i]=bin.charCodeAt(i);
+        return out.buffer;
+      }
+      function bufToB64url(buf){
+        var bytes=new Uint8Array(buf);
+        var s="";
+        for(var i=0;i<bytes.length;i++) s+=String.fromCharCode(bytes[i]);
+        return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+      }
+      function decodeCreate(pk){
+        pk.challenge=b64urlToBuf(pk.challenge);
+        if(pk.user&&pk.user.id) pk.user.id=b64urlToBuf(pk.user.id);
+        if(pk.excludeCredentials){
+          pk.excludeCredentials=pk.excludeCredentials.map(function(c){ c.id=b64urlToBuf(c.id); return c; });
+        }
+        return pk;
+      }
+      function encodeAttestation(cred){
+        var res=cred.response;
+        return {
+          id: cred.id,
+          rawId: bufToB64url(cred.rawId),
+          type: cred.type,
+          authenticatorAttachment: cred.authenticatorAttachment||"",
+          response: {
+            clientDataJSON: bufToB64url(res.clientDataJSON),
+            attestationObject: bufToB64url(res.attestationObject),
+            transports: res.getTransports ? res.getTransports() : []
+          },
+          clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {}
+        };
+      }
+      var csrf="{{.CSRFToken}}";
+      var btn=document.getElementById("passkey-enroll");
+      var status=document.getElementById("passkey-enroll-status");
+      if(!btn) return;
+      btn.addEventListener("click", async function(){
+        if(!window.PublicKeyCredential){ status.hidden=false; status.textContent="Passkeys are not available in this browser."; return; }
+        try{
+          status.hidden=false; status.textContent="Waiting for your authenticator…";
+          var begin=await fetch("/profile/passkeys/register/begin",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:"{}"});
+          var started=await begin.json();
+          if(!begin.ok) throw new Error(started.error_description||"Could not start passkey setup");
+          var cred=await navigator.credentials.create({publicKey: decodeCreate(started.publicKey)});
+          var finish=await fetch("/profile/passkeys/register/finish",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body: JSON.stringify({challenge_id: started.challenge_id, name: "Passkey", credential: encodeAttestation(cred)})});
+          var done=await finish.json().catch(function(){return {};});
+          if(!finish.ok) throw new Error(done.error_description||"Could not save that passkey");
+          window.location.href="/profile?status=passkey";
+        }catch(e){
+          status.hidden=false; status.textContent=e.message||"Could not add a passkey";
+        }
+      });
+    })();
+    </script>
+    {{end}}
+
     <h2 class="apps">Authenticator</h2>
     {{if .MFAEnabled}}
     <form method="POST" action="/profile/mfa">

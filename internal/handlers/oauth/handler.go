@@ -254,13 +254,13 @@ func (h *Handler) SetSession(w http.ResponseWriter, userID, username string) {
 
 func (h *Handler) SetSessionWithMFA(w http.ResponseWriter, userID, username string, mfaVerified bool) {
 	defer telemetry.Step("oauth.Handler.SetSessionWithMFA")()
-	h.SetSessionRequest(w, nil, userID, username, mfaVerified)
+	_ = h.SetSessionRequest(w, nil, userID, username, mfaVerified)
 }
 
-func (h *Handler) SetSessionRequest(w http.ResponseWriter, r *http.Request, userID, username string, mfaVerified bool) {
+func (h *Handler) SetSessionRequest(w http.ResponseWriter, r *http.Request, userID, username string, mfaVerified bool) error {
 	defer telemetry.Step("oauth.Handler.SetSessionRequest")()
 	if h.sessions == nil {
-		return
+		return nil
 	}
 	ua, ip := "", ""
 	if r != nil {
@@ -273,9 +273,10 @@ func (h *Handler) SetSessionRequest(w http.ResponseWriter, r *http.Request, user
 	}
 	sess, err := h.sessions.Start(userID, username, ua, ip, mfaVerified)
 	if err != nil {
-		return
+		return err
 	}
 	h.writeSessionCookie(w, sess.ID)
+	return nil
 }
 
 // SetPasswordResetSession starts a session that cannot authorize or approve a device.

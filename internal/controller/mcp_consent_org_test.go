@@ -563,7 +563,9 @@ func newMCPEnv(t *testing.T) *mcpEnv {
 func (e *mcpEnv) signIn(t *testing.T, username string) {
 	t.Helper()
 	sign := httptest.NewRecorder()
-	e.oauth.SetSessionRequest(sign, httptest.NewRequest(http.MethodGet, e.ts.URL+"/", nil), e.users[username], username, true)
+	if err := e.oauth.SetSessionRequest(sign, httptest.NewRequest(http.MethodGet, e.ts.URL+"/", nil), e.users[username], username, true); err != nil {
+		t.Fatal(err)
+	}
 	base, _ := url.Parse(e.ts.URL)
 	e.client.Jar.SetCookies(base, sign.Result().Cookies())
 }

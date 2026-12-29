@@ -41,6 +41,7 @@ type ManagementController struct {
 	access             *service.AccessService
 	managementClientID string
 	clientKeys         *service.ClientKeyService
+	webauthn           *service.WebAuthnService
 }
 
 func (c *ManagementController) SetPush(h *push.Handler) {

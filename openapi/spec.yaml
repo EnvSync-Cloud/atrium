@@ -2897,6 +2897,84 @@ paths:
         "200":
           description: Login events
 
+  /api/me/passkeys:
+    get:
+      tags: [CIAM]
+      summary: List passkeys for the current user
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: Enrolled passkeys (empty when passkeys are disabled)
+
+  /api/me/passkeys/register/begin:
+    post:
+      tags: [CIAM]
+      summary: Start passkey enrollment for the current user
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: WebAuthn creation options and challenge_id
+        "404":
+          description: Passkeys are disabled
+
+  /api/me/passkeys/register/finish:
+    post:
+      tags: [CIAM]
+      summary: Finish passkey enrollment for the current user
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, credential]
+              properties:
+                challenge_id: { type: string }
+                name: { type: string }
+                credential: { type: object }
+      responses:
+        "201":
+          description: Enrolled passkey
+        "400":
+          description: Invalid or reused challenge
+        "404":
+          description: Passkeys are disabled
+
+  /api/me/passkeys/{id}:
+    patch:
+      tags: [CIAM]
+      summary: Rename a passkey
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+      responses:
+        "200":
+          description: Renamed
+    delete:
+      tags: [CIAM]
+      summary: Revoke a passkey
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted
+
   /api/users/{userID}/migration-notice:
     post:
       tags: [Management]
@@ -3069,6 +3147,107 @@ paths:
       responses:
         "200":
           description: MFA disabled
+
+  /api/users/{userID}/passkeys:
+    get:
+      tags: [Management]
+      summary: List passkeys for a user
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: userID
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Enrolled passkeys
+
+  /api/users/{userID}/passkeys/register/begin:
+    post:
+      tags: [Management]
+      summary: Start passkey enrollment for a user
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: userID
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: WebAuthn creation options and challenge_id
+        "404":
+          description: User not found, or passkeys are disabled
+
+  /api/users/{userID}/passkeys/register/finish:
+    post:
+      tags: [Management]
+      summary: Finish passkey enrollment for a user
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: userID
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, credential]
+              properties:
+                challenge_id: { type: string }
+                name: { type: string }
+                credential: { type: object }
+      responses:
+        "201":
+          description: Enrolled passkey
+        "400":
+          description: Invalid or reused challenge
+        "404":
+          description: User not found, or passkeys are disabled
+
+  /api/users/{userID}/passkeys/{id}:
+    patch:
+      tags: [Management]
+      summary: Rename a user's passkey
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: userID
+          in: path
+          required: true
+          schema: { type: string }
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+      responses:
+        "200":
+          description: Renamed
+    delete:
+      tags: [Management]
+      summary: Revoke a user's passkey
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: userID
+          in: path
+          required: true
+          schema: { type: string }
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted
 
   /api/users/{userID}/push/revoke:
     post:

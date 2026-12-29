@@ -349,7 +349,9 @@ func TestHandleDeviceVerificationDenyDoesNotOverwriteApproved(t *testing.T) {
 	}
 
 	sign := httptest.NewRecorder()
-	env.h.SetSessionRequest(sign, httptest.NewRequest(http.MethodGet, "/", nil), env.user.ID, env.user.Username, true)
+	if err := env.h.SetSessionRequest(sign, httptest.NewRequest(http.MethodGet, "/", nil), env.user.ID, env.user.Username, true); err != nil {
+		t.Fatal(err)
+	}
 	pageReq := httptest.NewRequest(http.MethodGet, "/device?user_code=KEEP-CODE", nil)
 	copyCookies(sign, pageReq)
 	page := httptest.NewRecorder()
@@ -389,7 +391,9 @@ func TestHandleDeviceVerificationApproveIsIdempotentForSameUser(t *testing.T) {
 	}
 
 	sign := httptest.NewRecorder()
-	env.h.SetSessionRequest(sign, httptest.NewRequest(http.MethodGet, "/", nil), env.user.ID, env.user.Username, true)
+	if err := env.h.SetSessionRequest(sign, httptest.NewRequest(http.MethodGet, "/", nil), env.user.ID, env.user.Username, true); err != nil {
+		t.Fatal(err)
+	}
 	pageReq := httptest.NewRequest(http.MethodGet, "/device?user_code=SAME-CODE", nil)
 	copyCookies(sign, pageReq)
 	page := httptest.NewRecorder()

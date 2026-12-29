@@ -35,6 +35,7 @@ type WebController struct {
 	social       *service.SocialService
 	audit        *service.AuditLog
 	push         *push.Handler
+	webauthn     *service.WebAuthnService
 }
 
 func (c *WebController) SetPush(h *push.Handler) {
@@ -158,6 +159,12 @@ func (c *WebController) renderPage(w http.ResponseWriter, r *http.Request, page,
 			if extra["PasswordlessMode"] == "" {
 				extra["PasswordlessMode"] = "otp"
 			}
+		}
+		if _, ok := extra["PasskeyEnabled"]; !ok {
+			extra["PasskeyEnabled"] = c.passkeysOn()
+		}
+		if _, ok := extra["AutoPasskey"]; !ok && r != nil {
+			extra["AutoPasskey"] = r.URL.Query().Get("passkey") == "1"
 		}
 	}
 	data := oauthTemplateData(params, extra)
@@ -839,7 +846,12 @@ func (c *WebController) finishLogin(w http.ResponseWriter, r *http.Request, user
 	defer telemetry.Step("controller.WebController.finishLogin")()
 	if c.cfg != nil && c.cfg.Security.MFA.Required && c.totpSvc != nil {
 		mfaEnabled, _ := c.totpSvc.IsMFAEnabled(user.ID)
-		c.oauthHandler.SetSessionRequest(w, r, user.ID, user.Username, false)
+		if err := c.oauthHandler.SetSessionRequest(w, r, user.ID, user.Username, false); err != nil {
+			c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+				"Error": "Could not create a session.",
+			})
+			return
+		}
 		if !mfaEnabled {
 			http.Redirect(w, r, "/mfa/enroll?"+paramsQuery(params), http.StatusFound)
 			return
@@ -853,7 +865,12 @@ func (c *WebController) finishLogin(w http.ResponseWriter, r *http.Request, user
 		c.account.Record(user, r, true, false)
 	}
 	if c.oauthHandler != nil {
-		c.oauthHandler.SetSessionRequest(w, r, user.ID, user.Username, true)
+		if err := c.oauthHandler.SetSessionRequest(w, r, user.ID, user.Username, true); err != nil {
+			c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+				"Error": "Could not create a session.",
+			})
+			return
+		}
 	}
 	c.redirectAfterLogin(w, r, params)
 }

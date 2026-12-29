@@ -15,7 +15,7 @@ replaces the shared frame on every auth page. */}}
         <input type="hidden" name="login_step" value="identifier">
         <div class="form-group">
             <label for="username">{{.Brand.UsernameLabel}}</label>
-            <input type="text" id="username" name="username" value="{{.LoginHint}}" required autofocus autocomplete="{{.Brand.Autocomplete}}">
+            <input type="text" id="username" name="username" value="{{.LoginHint}}" required autofocus autocomplete="{{.Brand.Autocomplete}} webauthn">
         </div>
         {{template "bot_widget" .}}
         <button type="submit">{{.Brand.SubmitLabel}}</button>
@@ -27,6 +27,7 @@ replaces the shared frame on every auth page. */}}
         {{range .Providers}}<a href="/login/social/{{.ID}}?{{$.OAuthQuery}}">Continue with {{.Name}}</a>{{end}}
     </div>
     {{end}}
+    {{template "passkey_button" .}}
     {{if .Brand.ShowRegister}}<p class="below">Don't have an account? <a href="/register?client_id={{.ClientID}}&redirect_uri={{.RedirectURI}}&response_type={{.ResponseType}}&scope={{.Scope}}&state={{.State}}&nonce={{.Nonce}}&code_challenge={{.CodeChallenge}}&code_challenge_method={{.CodeChallengeMethod}}&next={{.Next}}">Sign up</a></p>{{end}}
     {{else}}
     <form method="POST" action="/login">
@@ -35,7 +36,7 @@ replaces the shared frame on every auth page. */}}
         {{if .IdentifierFirst}}<p class="hint"><a href="/login?{{.OAuthQuery}}">Change</a></p>{{end}}
         <div class="form-group">
             <label for="username">{{.Brand.UsernameLabel}}</label>
-            <input type="text" id="username" name="username" value="{{.LoginHint}}" required autofocus autocomplete="{{.Brand.Autocomplete}}">
+            <input type="text" id="username" name="username" value="{{.LoginHint}}" required autofocus autocomplete="{{.Brand.Autocomplete}} webauthn">
         </div>
         <div class="form-group">
             <label for="password">{{.Brand.PasswordLabel}}</label>
@@ -51,7 +52,9 @@ replaces the shared frame on every auth page. */}}
         {{range .Providers}}<a href="/login/social/{{.ID}}?{{$.OAuthQuery}}">Continue with {{.Name}}</a>{{end}}
     </div>
     {{end}}
+    {{template "passkey_button" .}}
     {{if .Brand.ShowRegister}}<p class="below">Don't have an account? <a href="/register?client_id={{.ClientID}}&redirect_uri={{.RedirectURI}}&response_type={{.ResponseType}}&scope={{.Scope}}&state={{.State}}&nonce={{.Nonce}}&code_challenge={{.CodeChallenge}}&code_challenge_method={{.CodeChallengeMethod}}&next={{.Next}}">Sign up</a></p>{{end}}
     {{end}}
+{{template "passkey_script" .}}
 {{template "card_close" .}}
 {{template "brand_footer" .}}

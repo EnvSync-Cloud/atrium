@@ -204,6 +204,8 @@ func (r *Router) setupRoutes() {
 	r.mux.Route("/login", func(r2 chi.Router) {
 		r2.Get("/", r.webCtrl.HandleLoginPage)
 		r2.Post("/", r.webCtrl.HandleLogin)
+		r2.Post("/passkey/begin", r.webCtrl.HandlePasskeyLoginBegin)
+		r2.Post("/passkey/finish", r.webCtrl.HandlePasskeyLoginFinish)
 	})
 	r.mux.Get("/login/link", r.webCtrl.HandleLoginLink)
 	r.mux.Route("/login/otp", func(r2 chi.Router) {

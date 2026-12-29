@@ -83,6 +83,9 @@ func Build(cfg *config.Config, db *database.DB, q queue.Queue, shared *redis.Cli
 	if err := config.ValidateXAA(cfg); err != nil {
 		return nil, err
 	}
+	if err := config.ValidateWebAuthn(cfg); err != nil {
+		return nil, err
+	}
 	if err := service.ValidateTrustedProxies(cfg.Security.TrustedProxies); err != nil {
 		return nil, err
 	}
@@ -175,6 +178,11 @@ func Build(cfg *config.Config, db *database.DB, q queue.Queue, shared *redis.Cli
 	jarSvc := service.NewJARService(cfg.Security.Issuer)
 	totpSvc := service.NewTOTPService(userRepo, &cfg.Security.MFA)
 	userSvc := service.NewUserService(userRepo, totpSvc, &cfg.Security, hasher)
+	webauthnSvc, err := service.NewWebAuthnService(repository.NewWebAuthnRepository(conn), userSvc, cfg)
+	if err != nil {
+		closeRedis(redisClient)
+		return nil, err
+	}
 	sessionSvc := service.NewSessionService(repository.NewSessionRepository(conn), cfg.Security.SessionLifetime)
 	logoutSvc := service.NewLogoutService(sessionSvc, clientRepo, oidcHandler)
 	accountSvc := service.NewAccountService(userSvc, userRepo, repository.NewEmailTokenRepository(conn), repository.NewLoginEventRepository(conn), sessionSvc, tokenRepo, mail, logoutSvc, cfg)
@@ -225,6 +233,7 @@ func Build(cfg *config.Config, db *database.DB, q queue.Queue, shared *redis.Cli
 		return nil, err
 	}
 	webCtrl.SetAudit(auditLog)
+	webCtrl.SetWebAuthn(webauthnSvc)
 	webCtrl.SetSocial(service.NewSocialService(cfg, userSvc, userRepo, repository.NewSocialRepository(conn), accountSvc, nil))
 	oauthHandler.SetTemplates(webCtrl.Templates())
 	grants := service.NewGrantService(consentRepo, tokenRepo, clientRepo)
@@ -232,6 +241,8 @@ func Build(cfg *config.Config, db *database.DB, q queue.Queue, shared *redis.Cli
 	accountCtrl := controller.NewAccountController(accountSvc, userSvc, sessionSvc, tokenRepo, totpSvc, oauthHandler, webCtrl.Templates(), cfg)
 	accountCtrl.SetAudit(auditLog)
 	accountCtrl.SetGrants(grants)
+	accountCtrl.SetWebAuthn(webauthnSvc)
+	mgmtCtrl.SetWebAuthn(webauthnSvc)
 	authn := auth.NewMiddleware(tokenRepo, clientRepo, userRepo, dpopSvc)
 
 	var pushHandler *push.Handler

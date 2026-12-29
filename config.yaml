@@ -73,6 +73,12 @@ security:
     issuer: "Atrium"
     digits: 6
     period: 30
+  webauthn:
+    enabled: true
+    rp_id: ""
+    rp_display_name: ""
+    origins: []
+    challenge_ttl: 5m
   mtls:
     enabled: true
     cert_binding: true # Bind tokens to client certs
