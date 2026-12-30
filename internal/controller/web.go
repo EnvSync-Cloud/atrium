@@ -2,6 +2,7 @@ package controller
 
 import (
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -912,13 +913,31 @@ func (c *WebController) HandleSocialStart(w http.ResponseWriter, r *http.Request
 		http.NotFound(w, r)
 		return
 	}
-	authURL, err := c.social.Begin(r.Context(), chi.URLParam(r, "provider"), extractOAuthParams(r))
+	params := extractOAuthParams(r)
+	// Opt-in headless return: when the consumer app wants the browser handed
+	// back to its own page instead of flowing through Atrium HTML or the
+	// `/oauth/authorize` hop, it passes `envsync_return_to=<allowlisted URL>`
+	// on the start request. Reject unknown URLs here so a crafted link can't
+	// smuggle a redirect through our callback.
+	returnTo := strings.TrimSpace(r.URL.Query().Get(service.EnvsyncReturnParam))
+	if returnTo != "" {
+		if !c.social.ReturnToAllowed(returnTo) {
+			http.Error(w, "return_to is not allowed", http.StatusBadRequest)
+			return
+		}
+		params[service.EnvsyncReturnParam] = returnTo
+	}
+	authURL, err := c.social.Begin(r.Context(), chi.URLParam(r, "provider"), params)
 	if errors.Is(err, service.ErrSocialProviderNotFound) {
 		http.NotFound(w, r)
 		return
 	}
 	if err != nil {
-		c.renderPage(w, r, "login.html", "Login", "Sign In", extractOAuthParams(r), map[string]any{
+		if returnTo != "" {
+			c.socialReturnError(w, r, returnTo, "", chi.URLParam(r, "provider"), "provider_unavailable")
+			return
+		}
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
 			"Error": "The identity provider is unavailable.",
 		})
 		return
@@ -938,30 +957,146 @@ func (c *WebController) HandleSocialCallback(w http.ResponseWriter, r *http.Requ
 	if params == nil {
 		params = map[string]string{}
 	}
+
+	returnTo := strings.TrimSpace(params[service.EnvsyncReturnParam])
+	headless := returnTo != "" && c.social.ReturnToAllowed(returnTo)
+
 	switch {
 	case errors.Is(err, service.ErrSocialProviderNotFound):
+		if headless {
+			c.socialReturnError(w, r, returnTo, "", id, "provider_not_found")
+			return
+		}
 		http.NotFound(w, r)
 	case errors.Is(err, service.ErrSocialRegistrationDisabled):
+		if headless {
+			// Benign outcome — the consumer app decides what to do (e.g. route
+			// the verified email through an OTP + link flow). Never show an
+			// Atrium HTML page to a landing-return subject.
+			c.socialReturn(w, r, returnTo, id, result, "social_registration_disabled")
+			return
+		}
 		writeHTMLStatus(w, http.StatusForbidden, "Social registration is disabled", "Social registration is disabled. Sign in with an existing account.")
 	case errors.Is(err, service.ErrSocialEmailInUse):
+		if headless {
+			c.socialReturn(w, r, returnTo, id, result, "email_in_use")
+			return
+		}
 		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
 			"Error": "An account with this email already exists. Sign in with your password.",
 		})
 	case errors.Is(err, service.ErrSocialAccountDisabled):
+		if headless {
+			c.socialReturnError(w, r, returnTo, "", id, "account_disabled")
+			return
+		}
 		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
 			"Error": "Invalid credentials",
 		})
 	case errors.Is(err, service.ErrSocialState):
+		if headless {
+			c.socialReturnError(w, r, returnTo, "", id, "invalid_state")
+			return
+		}
 		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
 			"Error": "Sign-in could not be completed. Try again.",
 		})
 	case err != nil:
+		if headless {
+			c.socialReturnError(w, r, returnTo, "", id, "provider_rejected")
+			return
+		}
 		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
 			"Error": "The identity provider rejected the sign-in.",
 		})
 	default:
+		if headless {
+			c.socialReturn(w, r, returnTo, id, result, "")
+			return
+		}
 		c.finishLogin(w, r, result.User, params)
 	}
+}
+
+// socialReturn issues a one-shot ticket carrying the social outcome and
+// 302s to the consumer app. `errorCode` is empty on success and set for
+// benign outcomes the app must still handle headlessly.
+func (c *WebController) socialReturn(w http.ResponseWriter, r *http.Request, returnTo, provider string, result service.SocialResult, errorCode string) {
+	defer telemetry.Step("controller.WebController.socialReturn")()
+	ticket, err := c.social.IssueTicket(provider, result, errorCode, returnTo)
+	if err != nil {
+		http.Error(w, "could not issue ticket", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, appendTicket(returnTo, ticket), http.StatusFound)
+}
+
+// socialReturnError bails out to the consumer app without a user payload.
+// Used for provider-not-found, state, upstream-rejected, etc. — outcomes
+// where Atrium has no verified identity to hand off.
+func (c *WebController) socialReturnError(w http.ResponseWriter, r *http.Request, returnTo, _unused, provider, errorCode string) {
+	defer telemetry.Step("controller.WebController.socialReturnError")()
+	ticket, err := c.social.IssueTicket(provider, service.SocialResult{}, errorCode, returnTo)
+	if err != nil {
+		http.Error(w, "could not issue ticket", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, appendTicket(returnTo, ticket), http.StatusFound)
+}
+
+func appendTicket(returnTo, ticket string) string {
+	sep := "?"
+	if strings.Contains(returnTo, "?") {
+		sep = "&"
+	}
+	return returnTo + sep + "ticket=" + url.QueryEscape(ticket)
+}
+
+// HandleSocialTicketExchange trades the opaque code issued by the headless
+// social callback for the verified profile. Accepts form-encoded or JSON body
+// with field `ticket`. The ticket is single-use: a second call returns 404.
+// This endpoint never renders HTML; it is for consumer apps only.
+func (c *WebController) HandleSocialTicketExchange(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleSocialTicketExchange")()
+	if c.social == nil {
+		http.NotFound(w, r)
+		return
+	}
+	var ticket string
+	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(contentType, "application/json") {
+		var body struct {
+			Ticket string `json:"ticket"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_body", "invalid ticket body")
+			return
+		}
+		ticket = strings.TrimSpace(body.Ticket)
+	} else {
+		_ = r.ParseForm()
+		ticket = strings.TrimSpace(r.FormValue("ticket"))
+	}
+	if ticket == "" {
+		writeError(w, http.StatusBadRequest, "ticket_missing", "ticket is required")
+		return
+	}
+	result, err := c.social.ExchangeTicket(ticket)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "ticket_not_found", "ticket is invalid, used, or expired")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"provider":       result.Provider,
+		"subject":        result.Subject,
+		"email":          result.Email,
+		"email_verified": result.EmailVerified,
+		"given_name":     result.GivenName,
+		"family_name":    result.FamilyName,
+		"error_code":     result.ErrorCode,
+	})
 }
 
 func writeHTMLStatus(w http.ResponseWriter, status int, title, message string) {

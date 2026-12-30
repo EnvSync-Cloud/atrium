@@ -92,3 +92,102 @@ func IsNotFound(err error) bool {
 	defer telemetry.Step("repository.IsNotFound")()
 	return errors.Is(err, sql.ErrNoRows)
 }
+
+// SocialTicket is the one-shot ticket issued when a social callback has to
+// return headlessly to an allowlisted external URL. It carries the verified
+// profile fields (or an error code) so the consumer app can continue login
+// or onboarding without ever rendering an Atrium HTML page.
+type SocialTicket struct {
+	Ticket        string
+	Provider      string
+	UserID        string
+	Subject       string
+	Email         string
+	EmailVerified bool
+	GivenName     string
+	FamilyName    string
+	ErrorCode     string
+	ReturnTo      string
+	ExpiresAt     time.Time
+	Used          bool
+}
+
+func (r *SocialRepository) SaveTicket(row SocialTicket) error {
+	defer telemetry.Step("repository.SocialRepository.SaveTicket")()
+	verified := 0
+	if row.EmailVerified {
+		verified = 1
+	}
+	_, err := r.db.Exec(`INSERT INTO social_tickets
+		(ticket, provider, user_id, subject, email, email_verified, given_name, family_name, error_code, return_to, created_at, expires_at, used)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+		row.Ticket,
+		row.Provider,
+		nullIfEmpty(row.UserID),
+		nullIfEmpty(row.Subject),
+		nullIfEmpty(row.Email),
+		verified,
+		nullIfEmpty(row.GivenName),
+		nullIfEmpty(row.FamilyName),
+		nullIfEmpty(row.ErrorCode),
+		row.ReturnTo,
+		time.Now().UTC().Format(time.RFC3339),
+		row.ExpiresAt.UTC().Format(time.RFC3339),
+	)
+	return err
+}
+
+// ConsumeTicket atomically marks the ticket used and returns its contents.
+// A missing, already-used, or expired ticket returns sql.ErrNoRows.
+func (r *SocialRepository) ConsumeTicket(ticket string) (SocialTicket, error) {
+	defer telemetry.Step("repository.SocialRepository.ConsumeTicket")()
+	res, err := r.db.Exec(`UPDATE social_tickets SET used = 1 WHERE ticket = ? AND used = 0`, ticket)
+	if err != nil {
+		return SocialTicket{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return SocialTicket{}, err
+	}
+	if n == 0 {
+		return SocialTicket{}, sql.ErrNoRows
+	}
+	var (
+		row          SocialTicket
+		userID       sql.NullString
+		subject      sql.NullString
+		email        sql.NullString
+		givenName    sql.NullString
+		familyName   sql.NullString
+		errorCode    sql.NullString
+		verifiedInt  int
+		expiresAtStr string
+	)
+	err = r.db.QueryRow(`SELECT ticket, provider, user_id, subject, email, email_verified, given_name, family_name, error_code, return_to, expires_at
+		FROM social_tickets WHERE ticket = ?`, ticket).
+		Scan(&row.Ticket, &row.Provider, &userID, &subject, &email, &verifiedInt, &givenName, &familyName, &errorCode, &row.ReturnTo, &expiresAtStr)
+	if err != nil {
+		return SocialTicket{}, err
+	}
+	row.UserID = userID.String
+	row.Subject = subject.String
+	row.Email = email.String
+	row.GivenName = givenName.String
+	row.FamilyName = familyName.String
+	row.ErrorCode = errorCode.String
+	row.EmailVerified = verifiedInt == 1
+	if parsed, err := time.Parse(time.RFC3339, expiresAtStr); err == nil {
+		row.ExpiresAt = parsed
+	}
+	if time.Now().After(row.ExpiresAt) {
+		return SocialTicket{}, sql.ErrNoRows
+	}
+	return row, nil
+}
+
+func nullIfEmpty(value string) interface{} {
+	if value == "" {
+		return nil
+	}
+	return value
+}

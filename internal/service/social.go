@@ -36,6 +36,30 @@ type SocialButton struct {
 type SocialResult struct {
 	User   *models.User
 	Params map[string]string
+	// Profile is set on both success and benign errors (ErrSocialEmailInUse,
+	// ErrSocialRegistrationDisabled). Allowed consumer apps need the verified
+	// email to continue login or an OTP link flow — Atrium must not render an
+	// HTML error in that case.
+	Profile social.Profile
+}
+
+// EnvsyncReturnParam is the query key a consumer app sets on `/login/social/{id}`
+// to opt into the headless return flow. Value must be in SocialConfig.ReturnAllowlist.
+const EnvsyncReturnParam = "envsync_return_to"
+
+// SocialTicketTTL is how long a social ticket remains valid at rest.
+const SocialTicketTTL = 2 * time.Minute
+
+// SocialTicketResult is the payload consumer apps receive from the ticket
+// exchange endpoint. It is only ever returned once (single-use).
+type SocialTicketResult struct {
+	Provider      string
+	Subject       string
+	Email         string
+	EmailVerified bool
+	GivenName     string
+	FamilyName    string
+	ErrorCode     string
 }
 
 type SocialService struct {
@@ -168,13 +192,81 @@ func (s *SocialService) Complete(ctx context.Context, id, code, state string) (S
 	}
 	profile, err := s.upstream.Profile(ctx, resolved, redirectURI, tok, row.Nonce)
 	if err != nil {
-		return SocialResult{}, err
+		return SocialResult{Params: row.Params}, err
 	}
 	user, err := s.findOrCreate(id, profile)
 	if err != nil {
-		return SocialResult{Params: row.Params}, err
+		return SocialResult{Params: row.Params, Profile: profile}, err
 	}
-	return SocialResult{User: user, Params: row.Params}, nil
+	return SocialResult{User: user, Params: row.Params, Profile: profile}, nil
+}
+
+// ReturnToAllowed reports whether `returnTo` is in the configured allowlist
+// of landing-card URLs. An empty allowlist always returns false — operators
+// must opt in explicitly before Atrium will trust a return URL.
+func (s *SocialService) ReturnToAllowed(returnTo string) bool {
+	defer telemetry.Step("service.SocialService.ReturnToAllowed")()
+	if s == nil || s.cfg == nil || returnTo == "" {
+		return false
+	}
+	for _, allowed := range s.cfg.Social.ReturnAllowlist {
+		if strings.EqualFold(strings.TrimSpace(allowed), returnTo) {
+			return true
+		}
+	}
+	return false
+}
+
+// IssueTicket persists a one-shot ticket carrying a verified social profile
+// (or an error code for benign outcomes such as `ErrSocialEmailInUse`) and
+// returns the opaque code the consumer app will exchange.
+func (s *SocialService) IssueTicket(provider string, result SocialResult, errorCode string, returnTo string) (string, error) {
+	defer telemetry.Step("service.SocialService.IssueTicket")()
+	code, err := randomHex(32)
+	if err != nil {
+		return "", err
+	}
+	row := repository.SocialTicket{
+		Ticket:        code,
+		Provider:      provider,
+		Subject:       result.Profile.Subject,
+		Email:         result.Profile.Email,
+		EmailVerified: result.Profile.EmailVerified,
+		GivenName:     result.Profile.GivenName,
+		FamilyName:    result.Profile.FamilyName,
+		ErrorCode:     errorCode,
+		ReturnTo:      returnTo,
+		ExpiresAt:     time.Now().Add(SocialTicketTTL),
+	}
+	if result.User != nil {
+		row.UserID = result.User.ID
+		if row.Email == "" {
+			row.Email = result.User.Email
+		}
+	}
+	if err := s.repo.SaveTicket(row); err != nil {
+		return "", err
+	}
+	return code, nil
+}
+
+// ExchangeTicket consumes a ticket and returns its payload. A missing,
+// already-used, or expired ticket returns sql.ErrNoRows.
+func (s *SocialService) ExchangeTicket(ticket string) (SocialTicketResult, error) {
+	defer telemetry.Step("service.SocialService.ExchangeTicket")()
+	row, err := s.repo.ConsumeTicket(ticket)
+	if err != nil {
+		return SocialTicketResult{}, err
+	}
+	return SocialTicketResult{
+		Provider:      row.Provider,
+		Subject:       row.Subject,
+		Email:         row.Email,
+		EmailVerified: row.EmailVerified,
+		GivenName:     row.GivenName,
+		FamilyName:    row.FamilyName,
+		ErrorCode:     row.ErrorCode,
+	}, nil
 }
 
 func (s *SocialService) findOrCreate(provider string, profile social.Profile) (*models.User, error) {
@@ -202,7 +294,12 @@ func (s *SocialService) findOrCreate(provider string, profile social.Profile) (*
 			return nil, err
 		}
 	}
-	if s.cfg.Security.DisableRegistration || s.cfg.Security.DisableSocialRegistration {
+	// Split the two flags: `disable_registration` closes password sign-up, but
+	// social sign-up is gated separately by `disable_social_registration`. This
+	// lets operators keep self-serve password accounts off (EnvSync hosted) while
+	// allowing verified GitHub / Google subjects to continue through to the
+	// consumer app, which then applies its own linking / onboarding rules.
+	if s.cfg.Security.DisableSocialRegistration {
 		return nil, ErrSocialRegistrationDisabled
 	}
 	username, err := s.uniqueUsername(profile.Username, profile.Email, provider, profile.Subject)

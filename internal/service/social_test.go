@@ -80,11 +80,14 @@ func TestSocialRegistrationFlags(t *testing.T) {
 		t.Fatalf("users=%v err=%v", list, err)
 	}
 
+	// `disable_registration` closes password registration but must NOT block
+	// social — operators (EnvSync hosted) keep self-serve passwords off while
+	// allowing verified GitHub / Google subjects through to the consumer app.
 	cfg.Security.DisableSocialRegistration = false
 	cfg.Security.DisableRegistration = true
 	svc, _, _ = newSocialTest(t, upstream, cfg)
-	if _, _, err := beginAndComplete(t, svc, "code-2"); err != ErrSocialRegistrationDisabled {
-		t.Fatalf("disable_registration err = %v", err)
+	if _, _, err := beginAndComplete(t, svc, "code-2"); err != nil {
+		t.Fatalf("disable_registration must not block social; err = %v", err)
 	}
 
 	cfg = config.DefaultConfig()
@@ -103,6 +106,88 @@ func TestSocialRegistrationFlags(t *testing.T) {
 	}
 	if got.User.ID != existing.ID {
 		t.Fatal("linked identity did not sign in")
+	}
+}
+
+func TestSocialTicketIssueAndExchange(t *testing.T) {
+	upstream := socialUserInfoServer(t)
+	defer upstream.Close()
+	svc, _, _ := newSocialTest(t, upstream, config.DefaultConfig())
+	result, _, err := beginAndComplete(t, svc, "code-ticket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := svc.IssueTicket("acme", result, "", "https://example.com/auth")
+	if err != nil || ticket == "" {
+		t.Fatalf("issue ticket = %q err = %v", ticket, err)
+	}
+	payload, err := svc.ExchangeTicket(ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload.Email != "ada@example.com" || payload.Subject != "user-1" {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if !payload.EmailVerified {
+		t.Fatal("verified email bit was lost")
+	}
+	if _, err := svc.ExchangeTicket(ticket); err == nil {
+		t.Fatal("ticket was reusable")
+	}
+}
+
+func TestSocialTicketCarriesBenignError(t *testing.T) {
+	upstream := socialUserInfoServer(t)
+	defer upstream.Close()
+	svc, users, _ := newSocialTest(t, upstream, config.DefaultConfig())
+	if _, err := users.CreateUser("local", "correct horse", "ada@example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	result, _, err := beginAndComplete(t, svc, "code-benign")
+	if err != ErrSocialEmailInUse {
+		t.Fatalf("err = %v", err)
+	}
+	// The profile is still carried through on the result so the ticket can tell
+	// the consumer app which verified email the user came from.
+	if result.Profile.Email != "ada@example.com" {
+		t.Fatalf("profile = %+v", result.Profile)
+	}
+	ticket, err := svc.IssueTicket("acme", result, "email_in_use", "https://example.com/auth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := svc.ExchangeTicket(ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload.ErrorCode != "email_in_use" {
+		t.Fatalf("payload.ErrorCode = %q", payload.ErrorCode)
+	}
+	if payload.Email != "ada@example.com" {
+		t.Fatalf("payload.Email = %q", payload.Email)
+	}
+}
+
+func TestSocialReturnToAllowlist(t *testing.T) {
+	upstream := socialUserInfoServer(t)
+	defer upstream.Close()
+	cfg := config.DefaultConfig()
+	cfg.Social.ReturnAllowlist = []string{"https://envsync.cloud/auth"}
+	svc, _, _ := newSocialTest(t, upstream, cfg)
+	if !svc.ReturnToAllowed("https://envsync.cloud/auth") {
+		t.Fatal("allowlisted URL was rejected")
+	}
+	if svc.ReturnToAllowed("https://attacker.example/auth") {
+		t.Fatal("non-allowlisted URL was accepted")
+	}
+	if svc.ReturnToAllowed("") {
+		t.Fatal("empty URL was accepted")
+	}
+	// Default config has an empty allowlist — no URL is trusted.
+	bare := config.DefaultConfig()
+	bareSvc, _, _ := newSocialTest(t, upstream, bare)
+	if bareSvc.ReturnToAllowed("https://envsync.cloud/auth") {
+		t.Fatal("empty allowlist trusted a URL")
 	}
 }
 
