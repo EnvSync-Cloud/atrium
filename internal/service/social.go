@@ -183,10 +183,10 @@ func (s *SocialService) Complete(ctx context.Context, id, code, state string) (S
 	if err != nil {
 		return SocialResult{}, ErrSocialState
 	}
-	// Even on a provider denial (error=access_denied&state=...) or an expired
-	// row we return the stored params so the callback can honour the allowlisted
-	// envsync_return_to and 302 back to the consumer app with an error ticket
-	// instead of rendering Atrium HTML.
+	// The state row is already consumed. Every later failure has to carry the
+	// stored params so the callback can honour an allowlisted envsync_return_to
+	// and 302 back to the landing page instead of rendering Atrium HTML.
+	// The callback checks the allowlist again before it redirects.
 	if time.Now().After(row.ExpiresAt) {
 		return SocialResult{Params: row.Params}, ErrSocialState
 	}
@@ -195,16 +195,16 @@ func (s *SocialService) Complete(ctx context.Context, id, code, state string) (S
 	}
 	resolved, err := social.Resolve(raw)
 	if err != nil {
-		return SocialResult{}, err
+		return SocialResult{Params: row.Params}, err
 	}
 	resolved, err = s.upstream.Prepare(ctx, resolved)
 	if err != nil {
-		return SocialResult{}, err
+		return SocialResult{Params: row.Params}, err
 	}
 	redirectURI := s.redirectURI(id)
 	tok, err := s.upstream.Exchange(ctx, resolved, redirectURI, code, row.Verifier)
 	if err != nil {
-		return SocialResult{}, err
+		return SocialResult{Params: row.Params}, err
 	}
 	profile, err := s.upstream.Profile(ctx, resolved, redirectURI, tok, row.Nonce)
 	if err != nil {

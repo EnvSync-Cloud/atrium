@@ -179,11 +179,16 @@ func (c *Client) Profile(ctx context.Context, p Resolved, redirectURI string, to
 			}
 		}
 	}
-	if p.Type == "github" && stringClaim(claims, p.EmailField) == "" && p.Emails != "" && tok.AccessToken != "" {
-		email, verified := c.githubEmail(ctx, p.Emails, tok.AccessToken)
-		if email != "" {
-			claims[p.EmailField] = email
-			if verified {
+	if p.Type == "github" {
+		// /user returns the public profile address and does not send
+		// email_verified. Only /user/emails can prove an address, including
+		// when the public address is already present. Drop any claim /user
+		// sent so an unconfirmed address cannot pass the verified-email gate.
+		delete(claims, "email_verified")
+		if p.Emails != "" && tok.AccessToken != "" {
+			email, verified := c.githubEmail(ctx, p.Emails, tok.AccessToken, stringClaim(claims, p.EmailField))
+			if verified && email != "" {
+				claims[p.EmailField] = email
 				claims["email_verified"] = true
 			}
 		}
@@ -205,11 +210,10 @@ func (c *Client) Profile(ctx context.Context, p Resolved, redirectURI string, to
 		given, family = splitName(stringClaim(claims, "name"))
 	}
 	verified := false
-	if p.EmailVerifiedField != "" {
+	if p.Type == "github" {
+		verified = boolClaim(claims, "email_verified")
+	} else if p.EmailVerifiedField != "" {
 		verified = boolClaim(claims, p.EmailVerifiedField)
-	}
-	if p.Type == "github" && boolClaim(claims, "email_verified") {
-		verified = true
 	}
 	if p.Type == "facebook" {
 		verified = false
@@ -278,7 +282,12 @@ func (c *Client) userinfo(ctx context.Context, endpoint, accessToken string) (ma
 	return out, nil
 }
 
-func (c *Client) githubEmail(ctx context.Context, endpoint, accessToken string) (string, bool) {
+// githubEmail returns an address only when GitHub lists it with verified=true.
+// publicEmail is the /user profile address. When GitHub confirms that same
+// address, it is the one returned, even if another address is primary.
+// Otherwise the verified primary, then any verified address, is used.
+// An unverified public address is never returned.
+func (c *Client) githubEmail(ctx context.Context, endpoint, accessToken, publicEmail string) (string, bool) {
 	defer telemetry.Step("social.Client.githubEmail")()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -299,16 +308,33 @@ func (c *Client) githubEmail(ctx context.Context, endpoint, accessToken string) 
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		return "", false
 	}
-	var fallback string
+	publicEmail = strings.TrimSpace(publicEmail)
+	var confirmedPublic, primary, fallback string
 	for _, row := range rows {
-		if row.Verified && row.Primary {
-			return row.Email, true
+		email := strings.TrimSpace(row.Email)
+		if email == "" || !row.Verified {
+			continue
 		}
-		if row.Verified && fallback == "" {
-			fallback = row.Email
+		if publicEmail != "" && confirmedPublic == "" && strings.EqualFold(email, publicEmail) {
+			confirmedPublic = email
+		}
+		if row.Primary && primary == "" {
+			primary = email
+		}
+		if fallback == "" {
+			fallback = email
 		}
 	}
-	return fallback, fallback != ""
+	switch {
+	case confirmedPublic != "":
+		return confirmedPublic, true
+	case primary != "":
+		return primary, true
+	case fallback != "":
+		return fallback, true
+	default:
+		return "", false
+	}
 }
 
 func (c *Client) do(req *http.Request) ([]byte, error) {

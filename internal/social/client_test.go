@@ -133,3 +133,122 @@ func rsaJWK(pub *rsa.PublicKey, kid string) map[string]string {
 		"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
 	}
 }
+
+// GitHub /user includes a public profile email and never sends email_verified.
+// The address is verified only when /user/emails says so, and that call still
+// happens when the public email is already present.
+func TestGitHubEmailVerifiedOnlyFromEmailsEndpoint(t *testing.T) {
+	cases := []struct {
+		name         string
+		user         map[string]any
+		emails       any
+		emailsStatus int
+		wantEmail    string
+		wantVerified bool
+	}{
+		{
+			name: "verified public email",
+			user: map[string]any{"id": 42, "login": "ada", "email": "ada@example.com"},
+			emails: []map[string]any{
+				{"email": "ada@example.com", "primary": true, "verified": true},
+			},
+			wantEmail: "ada@example.com", wantVerified: true,
+		},
+		{
+			name: "verified public email wins over a different primary",
+			user: map[string]any{"id": 42, "login": "ada", "email": "public@example.com"},
+			emails: []map[string]any{
+				{"email": "primary@example.com", "primary": true, "verified": true},
+				{"email": "public@example.com", "primary": false, "verified": true},
+			},
+			wantEmail: "public@example.com", wantVerified: true,
+		},
+		{
+			name: "public email casing follows the verified emails row",
+			user: map[string]any{"id": 42, "login": "ada", "email": "Ada@Example.com"},
+			emails: []map[string]any{
+				{"email": "ada@example.com", "primary": true, "verified": true},
+			},
+			wantEmail: "ada@example.com", wantVerified: true,
+		},
+		{
+			name: "private profile uses the verified primary",
+			user: map[string]any{"id": 42, "login": "ada", "email": nil},
+			emails: []map[string]any{
+				{"email": "ada@example.com", "primary": true, "verified": true},
+				{"email": "other@example.com", "primary": false, "verified": true},
+			},
+			wantEmail: "ada@example.com", wantVerified: true,
+		},
+		{
+			name: "unverified public email is not confirmed by a forged user claim",
+			user: map[string]any{"id": 42, "login": "ada", "email": "ada@example.com", "email_verified": true},
+			emails: []map[string]any{
+				{"email": "ada@example.com", "primary": true, "verified": false},
+			},
+			wantEmail: "ada@example.com", wantVerified: false,
+		},
+		{
+			name: "unverified public email does not replace a different verified address",
+			user: map[string]any{"id": 42, "login": "ada", "email": "victim@example.com", "email_verified": true},
+			emails: []map[string]any{
+				{"email": "victim@example.com", "primary": true, "verified": false},
+				{"email": "ada@example.com", "primary": false, "verified": true},
+			},
+			wantEmail: "ada@example.com", wantVerified: true,
+		},
+		{
+			name:         "emails endpoint failure leaves the public address unverified",
+			user:         map[string]any{"id": 42, "login": "ada", "email": "ada@example.com", "email_verified": true},
+			emailsStatus: http.StatusBadGateway,
+			wantEmail:    "ada@example.com", wantVerified: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var emailHits int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer tok" {
+					http.Error(w, "no token", http.StatusUnauthorized)
+					return
+				}
+				switch r.URL.Path {
+				case "/user":
+					_ = json.NewEncoder(w).Encode(tc.user)
+				case "/user/emails":
+					emailHits++
+					if tc.emailsStatus != 0 {
+						http.Error(w, "emails down", tc.emailsStatus)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(tc.emails)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			p, err := Resolve(config.SocialProvider{
+				ID: "github", Type: "github", ClientID: "cid", ClientSecret: "sec",
+				AuthorizationEndpoint: srv.URL + "/authorize",
+				TokenEndpoint:         srv.URL + "/token",
+				UserinfoEndpoint:      srv.URL + "/user",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.Emails != srv.URL+"/user/emails" {
+				t.Fatalf("emails endpoint = %s", p.Emails)
+			}
+			profile, err := NewClient(srv.Client()).Profile(context.Background(), p, "", tokenResult{AccessToken: "tok"}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if emailHits != 1 {
+				t.Fatalf("/user/emails calls = %d, want 1", emailHits)
+			}
+			if profile.Subject != "42" || profile.Email != tc.wantEmail || profile.EmailVerified != tc.wantVerified {
+				t.Fatalf("profile = %+v, want email %q verified %v", profile, tc.wantEmail, tc.wantVerified)
+			}
+		})
+	}
+}
