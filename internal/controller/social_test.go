@@ -55,7 +55,7 @@ func TestHandleSocialStartUnknownProviderRedirectsWhenAllowlisted(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("status = %d, want 302 to landing", resp.StatusCode)
 	}
@@ -104,7 +104,7 @@ func TestHandleSocialStartUnknownProviderStays404WithoutReturnTo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", resp.StatusCode)
 	}
@@ -260,7 +260,7 @@ func githubCallbackProvider(upstream string) config.SocialProvider {
 func (h *socialCallbackHarness) start(t *testing.T, returnTo string) string {
 	t.Helper()
 	resp := h.get(t, "/login/social/"+h.cfg.Social.Providers[0].ID+"?envsync_return_to="+url.QueryEscape(returnTo))
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("start status = %d body = %s", resp.StatusCode, readSocialBody(t, resp))
 	}
@@ -292,7 +292,7 @@ func (h *socialCallbackHarness) get(t *testing.T, path string) *http.Response {
 
 func assertLandingError(t *testing.T, svc *service.SocialService, resp *http.Response, errorCode string) {
 	t.Helper()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body := readSocialBody(t, resp)
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("status = %d, want 302; body = %s", resp.StatusCode, body)
