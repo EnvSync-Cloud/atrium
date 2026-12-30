@@ -200,6 +200,10 @@ func (r *Router) setupRoutes() {
 	r.mux.Get("/branding/assets/{name}", r.webCtrl.ServeBrandAsset)
 	r.mux.Get("/login/social/{provider}/callback", r.webCtrl.HandleSocialCallback)
 	r.mux.Get("/login/social/{provider}", r.webCtrl.HandleSocialStart)
+	// Headless ticket exchange — consumer apps (landing auth card) call this to
+	// trade the opaque code they received on `return_to` for the verified
+	// profile. POST so the ticket never lives in a URL or Referer header.
+	r.mux.Post("/login/social/ticket/exchange", r.webCtrl.HandleSocialTicketExchange)
 
 	r.mux.Route("/login", func(r2 chi.Router) {
 		r2.Get("/", r.webCtrl.HandleLoginPage)

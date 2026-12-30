@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,11 +81,14 @@ func TestSocialRegistrationFlags(t *testing.T) {
 		t.Fatalf("users=%v err=%v", list, err)
 	}
 
+	// `disable_registration` closes password registration but must NOT block
+	// social — operators (EnvSync hosted) keep self-serve passwords off while
+	// allowing verified GitHub / Google subjects through to the consumer app.
 	cfg.Security.DisableSocialRegistration = false
 	cfg.Security.DisableRegistration = true
 	svc, _, _ = newSocialTest(t, upstream, cfg)
-	if _, _, err := beginAndComplete(t, svc, "code-2"); err != ErrSocialRegistrationDisabled {
-		t.Fatalf("disable_registration err = %v", err)
+	if _, _, err := beginAndComplete(t, svc, "code-2"); err != nil {
+		t.Fatalf("disable_registration must not block social; err = %v", err)
 	}
 
 	cfg = config.DefaultConfig()
@@ -103,6 +107,178 @@ func TestSocialRegistrationFlags(t *testing.T) {
 	}
 	if got.User.ID != existing.ID {
 		t.Fatal("linked identity did not sign in")
+	}
+}
+
+func TestSocialTicketIssueAndExchange(t *testing.T) {
+	upstream := socialUserInfoServer(t)
+	defer upstream.Close()
+	svc, _, _ := newSocialTest(t, upstream, config.DefaultConfig())
+	result, _, err := beginAndComplete(t, svc, "code-ticket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := svc.IssueTicket("acme", result, "", "https://example.com/auth")
+	if err != nil || ticket == "" {
+		t.Fatalf("issue ticket = %q err = %v", ticket, err)
+	}
+	payload, err := svc.ExchangeTicket(ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload.Email != "ada@example.com" || payload.Subject != "user-1" {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if !payload.EmailVerified {
+		t.Fatal("verified email bit was lost")
+	}
+	// Consumer apps look up EnvSync memberships by directory user id, not the
+	// provider-side subject. The exchange payload must surface Atrium's user id.
+	if payload.UserID == "" || payload.UserID != result.User.ID {
+		t.Fatalf("payload.UserID = %q, want %q", payload.UserID, result.User.ID)
+	}
+	if _, err := svc.ExchangeTicket(ticket); err == nil {
+		t.Fatal("ticket was reusable")
+	}
+}
+
+// Provider denial (access_denied + state, no code) must preserve the stored
+// params — including envsync_return_to — so the callback can 302 back to the
+// consumer app instead of rendering Atrium HTML.
+func TestSocialCompleteEmptyCodeReturnsParams(t *testing.T) {
+	upstream := socialUserInfoServer(t)
+	defer upstream.Close()
+	svc, _, _ := newSocialTest(t, upstream, config.DefaultConfig())
+	authURL, err := svc.Begin(context.Background(), "acme", map[string]string{
+		EnvsyncReturnParam: "https://envsync.cloud/auth",
+		"client_id":        "app",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := u.Query().Get("state")
+	result, err := svc.Complete(context.Background(), "acme", "", state)
+	if err != ErrSocialState {
+		t.Fatalf("err = %v", err)
+	}
+	if result.Params[EnvsyncReturnParam] != "https://envsync.cloud/auth" {
+		t.Fatalf("params = %+v", result.Params)
+	}
+}
+
+// An empty or unverified upstream email must not create a directory user.
+// Linking (OTP, tenant resolution) has no source of truth without a verified
+// address, and silent registration on an unverified one is a takeover vector.
+func TestSocialRefusesUnverifiedEmail(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "tok"})
+		case "/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub": "user-1", "email": "ada@example.com", "email_verified": false, "preferred_username": "ada",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	svc, users, _ := newSocialTest(t, upstream, config.DefaultConfig())
+	result, _, err := beginAndComplete(t, svc, "code-unverified")
+	if err != ErrSocialEmailMissing {
+		t.Fatalf("err = %v", err)
+	}
+	// Profile is still carried so the ticket can surface the email the subject
+	// typed on the provider — the landing can retry OTP against it.
+	if result.Profile.Email != "ada@example.com" {
+		t.Fatalf("profile.Email = %q", result.Profile.Email)
+	}
+	list, listErr := users.ListUsers()
+	if listErr != nil || len(list) != 0 {
+		t.Fatalf("users=%v err=%v", list, listErr)
+	}
+}
+
+func TestSocialRefusesEmptyEmail(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "tok"})
+		case "/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub": "user-1", "preferred_username": "ada",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	svc, users, _ := newSocialTest(t, upstream, config.DefaultConfig())
+	if _, _, err := beginAndComplete(t, svc, "code-empty-email"); err != ErrSocialEmailMissing {
+		t.Fatalf("err = %v", err)
+	}
+	list, listErr := users.ListUsers()
+	if listErr != nil || len(list) != 0 {
+		t.Fatalf("users=%v err=%v", list, listErr)
+	}
+}
+
+func TestSocialTicketCarriesBenignError(t *testing.T) {
+	upstream := socialUserInfoServer(t)
+	defer upstream.Close()
+	svc, users, _ := newSocialTest(t, upstream, config.DefaultConfig())
+	if _, err := users.CreateUser("local", "correct horse", "ada@example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	result, _, err := beginAndComplete(t, svc, "code-benign")
+	if err != ErrSocialEmailInUse {
+		t.Fatalf("err = %v", err)
+	}
+	// The profile is still carried through on the result so the ticket can tell
+	// the consumer app which verified email the user came from.
+	if result.Profile.Email != "ada@example.com" {
+		t.Fatalf("profile = %+v", result.Profile)
+	}
+	ticket, err := svc.IssueTicket("acme", result, "email_in_use", "https://example.com/auth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := svc.ExchangeTicket(ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload.ErrorCode != "email_in_use" {
+		t.Fatalf("payload.ErrorCode = %q", payload.ErrorCode)
+	}
+	if payload.Email != "ada@example.com" {
+		t.Fatalf("payload.Email = %q", payload.Email)
+	}
+}
+
+func TestSocialReturnToAllowlist(t *testing.T) {
+	upstream := socialUserInfoServer(t)
+	defer upstream.Close()
+	cfg := config.DefaultConfig()
+	cfg.Social.ReturnAllowlist = []string{"https://envsync.cloud/auth"}
+	svc, _, _ := newSocialTest(t, upstream, cfg)
+	if !svc.ReturnToAllowed("https://envsync.cloud/auth") {
+		t.Fatal("allowlisted URL was rejected")
+	}
+	if svc.ReturnToAllowed("https://attacker.example/auth") {
+		t.Fatal("non-allowlisted URL was accepted")
+	}
+	if svc.ReturnToAllowed("") {
+		t.Fatal("empty URL was accepted")
+	}
+	// Default config has an empty allowlist — no URL is trusted.
+	bare := config.DefaultConfig()
+	bareSvc, _, _ := newSocialTest(t, upstream, bare)
+	if bareSvc.ReturnToAllowed("https://envsync.cloud/auth") {
+		t.Fatal("empty allowlist trusted a URL")
 	}
 }
 
@@ -160,6 +336,235 @@ func completeSocial(t *testing.T, svc *SocialService, code string) (SocialResult
 		t.Fatal("missing user")
 	}
 	return result, state
+}
+
+// A normal GitHub profile puts the public address on /user and does not send
+// email_verified. Sign-in must succeed when /user/emails confirms that address,
+// and the ticket must carry the verified bit so the consumer app can continue.
+func TestSocialGitHubPublicEmailVerifiedViaEmailsEndpoint(t *testing.T) {
+	var emailHits int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "tok"})
+		case "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 1001, "login": "ada", "name": "Ada Lovelace", "email": "ada@example.com",
+			})
+		case "/user/emails":
+			emailHits++
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"email": "ada@example.com", "primary": true, "verified": true},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	cfg := config.DefaultConfig()
+	svc, _, _ := newSocialTest(t, upstream, cfg)
+	useGitHubProvider(cfg, upstream)
+
+	result, _, err := beginAndComplete(t, svc, "code-public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emailHits == 0 {
+		t.Fatal("github /user/emails was not called")
+	}
+	if result.Profile.Email != "ada@example.com" || !result.Profile.EmailVerified || result.Profile.Subject != "1001" {
+		t.Fatalf("profile = %+v", result.Profile)
+	}
+	if result.User == nil || !result.User.EmailVerified || result.User.Email != "ada@example.com" {
+		t.Fatalf("user = %+v", result.User)
+	}
+	ticket, err := svc.IssueTicket("acme", result, "", "https://envsync.cloud/auth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := svc.ExchangeTicket(ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !payload.EmailVerified || payload.ErrorCode != "" || payload.UserID != result.User.ID || payload.Email != "ada@example.com" {
+		t.Fatalf("payload = %+v", payload)
+	}
+
+	again, _, err := beginAndComplete(t, svc, "code-return")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.User.ID != result.User.ID || !again.Profile.EmailVerified {
+		t.Fatalf("return = user %v profile %+v", again.User, again.Profile)
+	}
+}
+
+// An unverified GitHub address must not create a directory user or attach to
+// an existing one, even when /user claims email_verified.
+func TestSocialGitHubUnverifiedPublicEmailDoesNotCreateOrAttach(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "tok"})
+		case "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 1001, "login": "ada", "email": "ada@example.com", "email_verified": true,
+			})
+		case "/user/emails":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"email": "ada@example.com", "primary": true, "verified": false},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	cfg := config.DefaultConfig()
+	svc, users, repo := newSocialTest(t, upstream, cfg)
+	useGitHubProvider(cfg, upstream)
+
+	result, _, err := beginAndComplete(t, svc, "code-unproven")
+	if err != ErrSocialEmailMissing {
+		t.Fatalf("err = %v", err)
+	}
+	if result.Profile.Email != "ada@example.com" || result.Profile.EmailVerified {
+		t.Fatalf("profile = %+v", result.Profile)
+	}
+	if _, err := users.CreateUser("ada", "correct horse", "ada@example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := beginAndComplete(t, svc, "code-takeover"); err != ErrSocialEmailMissing {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := repo.FindIdentity("acme", "1001"); err == nil {
+		t.Fatal("unverified github subject was linked to the existing email")
+	}
+	list, err := users.ListUsers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].Email != "ada@example.com" {
+		t.Fatalf("users = %+v", list)
+	}
+}
+
+// Token exchange, discovery, and provider resolution fail after the state row
+// is consumed. The stored envsync_return_to has to survive so the callback can
+// leave the Atrium host.
+func TestSocialCompleteExchangeFailureReturnsParams(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "rejected", http.StatusBadRequest)
+	}))
+	defer upstream.Close()
+	cfg := config.DefaultConfig()
+	svc, _, _ := newSocialTest(t, upstream, cfg)
+	result, err := completeStoredReturn(t, svc, "bad-code")
+	if err == nil || !strings.Contains(err.Error(), "upstream returned") {
+		t.Fatalf("err = %v", err)
+	}
+	assertStoredReturn(t, result)
+}
+
+func TestSocialCompleteDiscoveryFailureReturnsParams(t *testing.T) {
+	var discoveryCalls int
+	var upstream *httptest.Server
+	upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/.well-known/openid-configuration") {
+			http.NotFound(w, r)
+			return
+		}
+		discoveryCalls++
+		if strings.HasPrefix(r.URL.Path, "/gone/") {
+			http.Error(w, "discovery unavailable", http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"authorization_endpoint": upstream.URL + "/authorize",
+			"token_endpoint":         upstream.URL + "/token",
+			"jwks_uri":               upstream.URL + "/jwks",
+		})
+	}))
+	defer upstream.Close()
+	cfg := config.DefaultConfig()
+	svc, _, _ := newSocialTest(t, upstream, cfg)
+	cfg.Social.Providers = []config.SocialProvider{{
+		ID: "acme", Type: "oidc", Enabled: true, ClientID: "cid", ClientSecret: "sec",
+		Issuer: upstream.URL,
+	}}
+	state := beginStoredReturn(t, svc)
+	if discoveryCalls != 1 {
+		t.Fatalf("discovery calls after begin = %d", discoveryCalls)
+	}
+	cfg.Social.Providers[0].Issuer = upstream.URL + "/gone"
+	result, err := svc.Complete(context.Background(), "acme", "code", state)
+	if err == nil || !strings.Contains(err.Error(), "upstream returned") {
+		t.Fatalf("err = %v", err)
+	}
+	if discoveryCalls != 2 {
+		t.Fatalf("discovery calls = %d, want the callback to fetch again", discoveryCalls)
+	}
+	assertStoredReturn(t, result)
+}
+
+func TestSocialCompleteResolveFailureReturnsParams(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	cfg := config.DefaultConfig()
+	svc, _, _ := newSocialTest(t, upstream, cfg)
+	state := beginStoredReturn(t, svc)
+	cfg.Social.Providers[0].Type = "not-a-provider"
+	result, err := svc.Complete(context.Background(), "acme", "code", state)
+	if err == nil || !strings.Contains(err.Error(), "unknown social provider type") {
+		t.Fatalf("err = %v", err)
+	}
+	assertStoredReturn(t, result)
+}
+
+func useGitHubProvider(cfg *config.Config, upstream *httptest.Server) {
+	cfg.Social.Providers = []config.SocialProvider{{
+		ID: "acme", Type: "github", Enabled: true, ClientID: "cid", ClientSecret: "sec",
+		AuthorizationEndpoint: upstream.URL + "/authorize",
+		TokenEndpoint:         upstream.URL + "/token",
+		UserinfoEndpoint:      upstream.URL + "/user",
+	}}
+}
+
+func beginStoredReturn(t *testing.T, svc *SocialService) string {
+	t.Helper()
+	authURL, err := svc.Begin(context.Background(), "acme", map[string]string{
+		EnvsyncReturnParam: "https://envsync.cloud/auth",
+		"client_id":        "app",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := u.Query().Get("state")
+	if state == "" {
+		t.Fatal("missing state")
+	}
+	return state
+}
+
+func completeStoredReturn(t *testing.T, svc *SocialService, code string) (SocialResult, error) {
+	t.Helper()
+	state := beginStoredReturn(t, svc)
+	return svc.Complete(context.Background(), "acme", code, state)
+}
+
+func assertStoredReturn(t *testing.T, result SocialResult) {
+	t.Helper()
+	if result.Params[EnvsyncReturnParam] != "https://envsync.cloud/auth" {
+		t.Fatalf("params = %+v", result.Params)
+	}
+	if result.User != nil {
+		t.Fatal("upstream failure created a user")
+	}
 }
 
 func beginAndComplete(t *testing.T, svc *SocialService, code string) (SocialResult, string, error) {

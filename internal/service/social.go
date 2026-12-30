@@ -24,6 +24,10 @@ var (
 	ErrSocialRegistrationDisabled = errors.New("social registration is disabled")
 	ErrSocialEmailInUse           = errors.New("email already registered")
 	ErrSocialAccountDisabled      = errors.New("account disabled")
+	// Returned when the upstream profile has no email or an unverified one. We
+	// refuse to mint a directory user without a verified address so later
+	// linking (OTP, membership lookup) has a source of truth.
+	ErrSocialEmailMissing = errors.New("social profile missing verified email")
 )
 
 // SocialButton is one link on the login page.
@@ -36,6 +40,35 @@ type SocialButton struct {
 type SocialResult struct {
 	User   *models.User
 	Params map[string]string
+	// Profile is set on both success and benign errors (ErrSocialEmailInUse,
+	// ErrSocialRegistrationDisabled). Allowed consumer apps need the verified
+	// email to continue login or an OTP link flow — Atrium must not render an
+	// HTML error in that case.
+	Profile social.Profile
+}
+
+// EnvsyncReturnParam is the query key a consumer app sets on `/login/social/{id}`
+// to opt into the headless return flow. Value must be in SocialConfig.ReturnAllowlist.
+const EnvsyncReturnParam = "envsync_return_to"
+
+// SocialTicketTTL is how long a social ticket remains valid at rest.
+const SocialTicketTTL = 2 * time.Minute
+
+// SocialTicketResult is the payload consumer apps receive from the ticket
+// exchange endpoint. It is only ever returned once (single-use).
+type SocialTicketResult struct {
+	Provider string
+	// UserID is the Atrium directory user id. Set only on a success ticket
+	// (or when Atrium already had a user for this subject). Distinct from
+	// Subject, which is the provider-side account id. Consumer apps that
+	// look up memberships must key on UserID, not Subject.
+	UserID        string
+	Subject       string
+	Email         string
+	EmailVerified bool
+	GivenName     string
+	FamilyName    string
+	ErrorCode     string
 }
 
 type SocialService struct {
@@ -139,7 +172,7 @@ func (s *SocialService) Begin(ctx context.Context, id string, params map[string]
 // Complete exchanges the code and finds or creates the local user.
 func (s *SocialService) Complete(ctx context.Context, id, code, state string) (SocialResult, error) {
 	defer telemetry.Step("service.SocialService.Complete")()
-	if code == "" || state == "" {
+	if state == "" {
 		return SocialResult{}, ErrSocialState
 	}
 	raw, ok := s.provider(id)
@@ -150,31 +183,107 @@ func (s *SocialService) Complete(ctx context.Context, id, code, state string) (S
 	if err != nil {
 		return SocialResult{}, ErrSocialState
 	}
+	// The state row is already consumed. Every later failure has to carry the
+	// stored params so the callback can honour an allowlisted envsync_return_to
+	// and 302 back to the landing page instead of rendering Atrium HTML.
+	// The callback checks the allowlist again before it redirects.
 	if time.Now().After(row.ExpiresAt) {
-		return SocialResult{}, ErrSocialState
+		return SocialResult{Params: row.Params}, ErrSocialState
+	}
+	if code == "" {
+		return SocialResult{Params: row.Params}, ErrSocialState
 	}
 	resolved, err := social.Resolve(raw)
 	if err != nil {
-		return SocialResult{}, err
+		return SocialResult{Params: row.Params}, err
 	}
 	resolved, err = s.upstream.Prepare(ctx, resolved)
 	if err != nil {
-		return SocialResult{}, err
+		return SocialResult{Params: row.Params}, err
 	}
 	redirectURI := s.redirectURI(id)
 	tok, err := s.upstream.Exchange(ctx, resolved, redirectURI, code, row.Verifier)
 	if err != nil {
-		return SocialResult{}, err
+		return SocialResult{Params: row.Params}, err
 	}
 	profile, err := s.upstream.Profile(ctx, resolved, redirectURI, tok, row.Nonce)
 	if err != nil {
-		return SocialResult{}, err
+		return SocialResult{Params: row.Params}, err
 	}
 	user, err := s.findOrCreate(id, profile)
 	if err != nil {
-		return SocialResult{Params: row.Params}, err
+		return SocialResult{Params: row.Params, Profile: profile}, err
 	}
-	return SocialResult{User: user, Params: row.Params}, nil
+	return SocialResult{User: user, Params: row.Params, Profile: profile}, nil
+}
+
+// ReturnToAllowed reports whether `returnTo` is in the configured allowlist
+// of landing-card URLs. An empty allowlist always returns false — operators
+// must opt in explicitly before Atrium will trust a return URL.
+func (s *SocialService) ReturnToAllowed(returnTo string) bool {
+	defer telemetry.Step("service.SocialService.ReturnToAllowed")()
+	if s == nil || s.cfg == nil || returnTo == "" {
+		return false
+	}
+	for _, allowed := range s.cfg.Social.ReturnAllowlist {
+		if strings.EqualFold(strings.TrimSpace(allowed), returnTo) {
+			return true
+		}
+	}
+	return false
+}
+
+// IssueTicket persists a one-shot ticket carrying a verified social profile
+// (or an error code for benign outcomes such as `ErrSocialEmailInUse`) and
+// returns the opaque code the consumer app will exchange.
+func (s *SocialService) IssueTicket(provider string, result SocialResult, errorCode string, returnTo string) (string, error) {
+	defer telemetry.Step("service.SocialService.IssueTicket")()
+	code, err := randomHex(32)
+	if err != nil {
+		return "", err
+	}
+	row := repository.SocialTicket{
+		Ticket:        code,
+		Provider:      provider,
+		Subject:       result.Profile.Subject,
+		Email:         result.Profile.Email,
+		EmailVerified: result.Profile.EmailVerified,
+		GivenName:     result.Profile.GivenName,
+		FamilyName:    result.Profile.FamilyName,
+		ErrorCode:     errorCode,
+		ReturnTo:      returnTo,
+		ExpiresAt:     time.Now().Add(SocialTicketTTL),
+	}
+	if result.User != nil {
+		row.UserID = result.User.ID
+		if row.Email == "" {
+			row.Email = result.User.Email
+		}
+	}
+	if err := s.repo.SaveTicket(row); err != nil {
+		return "", err
+	}
+	return code, nil
+}
+
+// ExchangeTicket consumes a ticket and returns its payload. A missing,
+// already-used, or expired ticket returns sql.ErrNoRows.
+func (s *SocialService) ExchangeTicket(ticket string) (SocialTicketResult, error) {
+	defer telemetry.Step("service.SocialService.ExchangeTicket")()
+	row, err := s.repo.ConsumeTicket(ticket)
+	if err != nil {
+		return SocialTicketResult{}, err
+	}
+	return SocialTicketResult{
+		Provider:      row.Provider,
+		UserID:        row.UserID,
+		Subject:       row.Subject,
+		Email:         row.Email,
+		EmailVerified: row.EmailVerified,
+		GivenName:     row.GivenName,
+		FamilyName:    row.FamilyName,
+		ErrorCode:     row.ErrorCode,
+	}, nil
 }
 
 func (s *SocialService) findOrCreate(provider string, profile social.Profile) (*models.User, error) {
@@ -193,16 +302,25 @@ func (s *SocialService) findOrCreate(provider string, profile social.Profile) (*
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	if profile.Email != "" {
-		existing, err := s.userRepo.GetByEmail(profile.Email)
-		if err == nil && existing != nil {
-			return nil, ErrSocialEmailInUse
-		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
+	// A directory user cannot be created without a verified email: the consumer
+	// app would have nothing to link against on OTP, and silent registration on
+	// an unverified address is an account-takeover vector.
+	if profile.Email == "" || !profile.EmailVerified {
+		return nil, ErrSocialEmailMissing
 	}
-	if s.cfg.Security.DisableRegistration || s.cfg.Security.DisableSocialRegistration {
+	existing, err := s.userRepo.GetByEmail(profile.Email)
+	if err == nil && existing != nil {
+		return nil, ErrSocialEmailInUse
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	// Split the two flags: `disable_registration` closes password sign-up, but
+	// social sign-up is gated separately by `disable_social_registration`. This
+	// lets operators keep self-serve password accounts off (EnvSync hosted) while
+	// allowing verified GitHub / Google subjects to continue through to the
+	// consumer app, which then applies its own linking / onboarding rules.
+	if s.cfg.Security.DisableSocialRegistration {
 		return nil, ErrSocialRegistrationDisabled
 	}
 	username, err := s.uniqueUsername(profile.Username, profile.Email, provider, profile.Subject)
