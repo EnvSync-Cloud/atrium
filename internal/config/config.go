@@ -254,6 +254,13 @@ type SocialProvider struct {
 
 type SocialConfig struct {
 	Providers []SocialProvider `yaml:"providers"`
+
+	// ReturnAllowlist lists exact URLs that a social start request may pass
+	// via the `return_to` query parameter. When the callback matches a listed
+	// URL, Atrium redirects there with a one-time opaque ticket instead of
+	// rendering any Atrium HTML (success or error). Consumer apps trade the
+	// ticket for the verified profile at `POST /login/social/ticket/exchange`.
+	ReturnAllowlist []string `yaml:"return_allowlist"`
 }
 
 type MFAConfig struct {
