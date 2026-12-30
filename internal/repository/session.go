@@ -44,6 +44,7 @@ func scanSession(scan func(dest ...any) error) (*models.BrowserSession, error) {
 
 const sessionColumns = `id, user_id, COALESCE(username, ''), auth_time, mfa_verified, COALESCE(user_agent, ''), COALESCE(ip, ''), created_at, expires_at, revoked, COALESCE(migration_password, 0)`
 
+// Get reads the session row every time. Revoked and expired sessions are not cached.
 func (r *SessionRepository) Get(id string) (*models.BrowserSession, error) {
 	defer telemetry.Step("repository.SessionRepository.Get")()
 	return scanSession(r.db.QueryRow(`SELECT `+sessionColumns+` FROM sessions WHERE id = ?`, id).Scan)
@@ -81,7 +82,7 @@ func (r *SessionRepository) ListByUser(userID string) ([]*models.BrowserSession,
 
 func (r *SessionRepository) RevokeAllExcept(userID, exceptSID string) ([]string, error) {
 	defer telemetry.Step("repository.SessionRepository.RevokeAllExcept")()
-	rows, err := r.db.Query(`SELECT id FROM sessions WHERE user_id = ? AND revoked = 0 AND id != ?`, userID, exceptSID)
+	rows, err := r.db.Query(`UPDATE sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0 AND id != ? RETURNING id`, userID, exceptSID)
 	if err != nil {
 		return nil, err
 	}
@@ -94,15 +95,7 @@ func (r *SessionRepository) RevokeAllExcept(userID, exceptSID string) ([]string,
 		}
 		ids = append(ids, id)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for _, id := range ids {
-		if _, err := r.db.Exec(`UPDATE sessions SET revoked = 1 WHERE id = ?`, id); err != nil {
-			return nil, err
-		}
-	}
-	return ids, nil
+	return ids, rows.Err()
 }
 
 func (r *SessionRepository) RecordClient(sid, clientID string) error {

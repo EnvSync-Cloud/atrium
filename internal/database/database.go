@@ -94,9 +94,13 @@ func openPostgres(dsn string) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
-	conn.SetMaxOpenConns(10)
-	conn.SetMaxIdleConns(5)
+	// database/sql is the pool. pgx is the driver under it (stdlib), not a
+	// second pgxpool. Stacking pgxpool here would open two pools per process.
+	maxOpen, maxIdle := postgresPoolLimits()
+	conn.SetMaxOpenConns(maxOpen)
+	conn.SetMaxIdleConns(maxIdle)
 	conn.SetConnMaxLifetime(30 * time.Minute)
+	conn.SetConnMaxIdleTime(5 * time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := conn.PingContext(ctx); err != nil {
@@ -617,7 +621,57 @@ func (db *DB) Migrate() error {
 	if err := db.hashStoredCredentials(); err != nil {
 		return err
 	}
-	return db.ensureUniqueEmails()
+	if err := db.ensureUniqueEmails(); err != nil {
+		return err
+	}
+	return db.ensureHotPathIndexes()
+}
+
+// postgresPoolLimits picks a small pool that can absorb concurrent token
+// and userinfo queries without holding idle connections for the whole
+// process lifetime. The floor stays above the old fixed size of 10. The
+// cap stays low so a laptop running the test suite does not exhaust a
+// shared Postgres max_connections when several packages open databases.
+func postgresPoolLimits() (maxOpen, maxIdle int) {
+	maxOpen = runtime.GOMAXPROCS(0) * 4
+	if maxOpen < 16 {
+		maxOpen = 16
+	}
+	if maxOpen > 32 {
+		maxOpen = 32
+	}
+	maxIdle = maxOpen / 2
+	return maxOpen, maxIdle
+}
+
+// ensureHotPathIndexes creates lookup indexes that the initial tables did
+// not ship with. Columns added by ALTER TABLE are indexed here, after those
+// alters, so a fresh database and an upgraded one both get them.
+func (db *DB) ensureHotPathIndexes() error {
+	indexes := []string{
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_id ON refresh_tokens(id)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_access ON refresh_tokens(access_token)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens(family_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_org_user ON refresh_tokens(org_id, user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_access_tokens_org_user ON access_tokens(org_id, user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_authorization_codes_user ON authorization_codes(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_authorization_codes_org_user ON authorization_codes(org_id, user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_org_memberships_user ON org_memberships(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_organization_domains_org ON organization_domains(org_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_device_codes_user_code ON device_codes(user_code)`,
+		`CREATE INDEX IF NOT EXISTS idx_device_codes_user ON device_codes(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_user_active ON sessions(user_id) WHERE revoked = 0`,
+		`CREATE INDEX IF NOT EXISTS idx_user_roles_org ON user_roles(org_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_scopes_org ON user_scopes(org_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_pairwise_subjects_user ON pairwise_subjects(user_id)`,
+	}
+	for _, stmt := range indexes {
+		if _, err := db.Exec(stmt); err != nil {
+			return fmt.Errorf("hot path indexes: %w", err)
+		}
+	}
+	return nil
 }
 
 func (db *DB) ensureUniqueEmails() error {

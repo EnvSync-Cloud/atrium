@@ -56,31 +56,30 @@ func scanOrg(scan func(dest ...any) error) (*models.Organization, error) {
 
 func (r *OrgRepository) Get(id string) (*models.Organization, error) {
 	defer telemetry.Step("repository.OrgRepository.Get")()
-	org, err := scanOrg(r.db.QueryRow(`SELECT id, slug, name, logo_url, created_at FROM organizations WHERE id = ? AND deleted_at IS NULL`, id).Scan)
-	if err != nil {
-		return nil, err
-	}
-	return r.withDomains(org)
+	return r.one(`SELECT o.id, o.slug, o.name, o.logo_url, o.created_at, d.domain
+		FROM organizations o
+		LEFT JOIN organization_domains d ON d.org_id = o.id
+		WHERE o.id = ? AND o.deleted_at IS NULL
+		ORDER BY d.domain`, id)
 }
 
 func (r *OrgRepository) GetBySlug(slug string) (*models.Organization, error) {
 	defer telemetry.Step("repository.OrgRepository.GetBySlug")()
-	org, err := scanOrg(r.db.QueryRow(`SELECT id, slug, name, logo_url, created_at FROM organizations WHERE slug = ? AND deleted_at IS NULL`, slug).Scan)
-	if err != nil {
-		return nil, err
-	}
-	return r.withDomains(org)
+	return r.one(`SELECT o.id, o.slug, o.name, o.logo_url, o.created_at, d.domain
+		FROM organizations o
+		LEFT JOIN organization_domains d ON d.org_id = o.id
+		WHERE o.slug = ? AND o.deleted_at IS NULL
+		ORDER BY d.domain`, slug)
 }
 
 func (r *OrgRepository) GetByDomain(domain string) (*models.Organization, error) {
 	defer telemetry.Step("repository.OrgRepository.GetByDomain")()
-	org, err := scanOrg(r.db.QueryRow(`SELECT o.id, o.slug, o.name, o.logo_url, o.created_at
-		FROM organizations o JOIN organization_domains d ON d.org_id = o.id
-		WHERE d.domain = ? AND o.deleted_at IS NULL`, domain).Scan)
-	if err != nil {
-		return nil, err
-	}
-	return r.withDomains(org)
+	return r.one(`SELECT o.id, o.slug, o.name, o.logo_url, o.created_at, d.domain
+		FROM organizations o
+		JOIN organization_domains match ON match.org_id = o.id AND match.domain = ?
+		LEFT JOIN organization_domains d ON d.org_id = o.id
+		WHERE o.deleted_at IS NULL
+		ORDER BY d.domain`, domain)
 }
 
 func (r *OrgRepository) ListForUser(userID string) ([]*models.Organization, error) {
@@ -122,12 +121,8 @@ func (r *OrgRepository) list(query string, args ...any) ([]*models.Organization,
 	if closeErr != nil {
 		return nil, closeErr
 	}
-	for i, org := range out {
-		full, err := r.withDomains(org)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = full
+	if err := r.attachDomains(out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -353,9 +348,47 @@ func (r *OrgRepository) MemberRole(orgID, userID string) (string, error) {
 
 func (r *OrgRepository) IsMember(orgID, userID string) (bool, error) {
 	defer telemetry.Step("repository.OrgRepository.IsMember")()
-	var n int
-	err := r.db.QueryRow(`SELECT COUNT(*) FROM org_memberships WHERE org_id = ? AND user_id = ?`, orgID, userID).Scan(&n)
-	return n > 0, err
+	var one int
+	err := r.db.QueryRow(`SELECT 1 FROM org_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`, orgID, userID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// OrgGrant is one organization visible to a userinfo or token check.
+// Member is false when the organization exists and the user is not in it.
+type OrgGrant struct {
+	Slug   string
+	Role   string
+	Exists bool
+	Member bool
+}
+
+// VisibleMembership loads the slug and membership in one query.
+// Domains stay out of this path. Callers that need domains use Get.
+func (r *OrgRepository) VisibleMembership(orgID, userID string) (OrgGrant, error) {
+	defer telemetry.Step("repository.OrgRepository.VisibleMembership")()
+	if r == nil || orgID == "" {
+		return OrgGrant{}, nil
+	}
+	var slug string
+	var role sql.NullString
+	err := r.db.QueryRow(`SELECT o.slug, m.role
+		FROM organizations o
+		LEFT JOIN org_memberships m ON m.org_id = o.id AND m.user_id = ?
+		WHERE o.id = ? AND o.deleted_at IS NULL`, userID, orgID).Scan(&slug, &role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OrgGrant{}, nil
+	}
+	if err != nil {
+		return OrgGrant{}, err
+	}
+	grant := OrgGrant{Slug: slug, Exists: true, Member: role.Valid}
+	if role.Valid {
+		grant.Role = role.String
+	}
+	return grant, nil
 }
 
 func (r *OrgRepository) SetClientOrg(clientID, orgID string) error {
@@ -364,19 +397,80 @@ func (r *OrgRepository) SetClientOrg(clientID, orgID string) error {
 	return err
 }
 
-func (r *OrgRepository) withDomains(org *models.Organization) (*models.Organization, error) {
-	defer telemetry.Step("repository.OrgRepository.withDomains")()
-	rows, err := r.db.Query(`SELECT domain FROM organization_domains WHERE org_id = ? ORDER BY domain`, org.ID)
+func (r *OrgRepository) one(query string, args ...any) (*models.Organization, error) {
+	defer telemetry.Step("repository.OrgRepository.one")()
+	rows, err := r.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
+	var org *models.Organization
 	for rows.Next() {
-		var domain string
-		if err := rows.Scan(&domain); err != nil {
+		var created dbTime
+		var domain sql.NullString
+		row := &models.Organization{}
+		if err := rows.Scan(&row.ID, &row.Slug, &row.Name, &row.LogoURL, &created, &domain); err != nil {
 			return nil, err
+		}
+		if org == nil {
+			row.CreatedAt = created.Time
+			org = row
+		}
+		if domain.Valid && domain.String != "" {
+			org.Domains = append(org.Domains, domain.String)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if org == nil {
+		return nil, sql.ErrNoRows
+	}
+	return org, nil
+}
+
+func (r *OrgRepository) attachDomains(orgs []*models.Organization) error {
+	defer telemetry.Step("repository.OrgRepository.attachDomains")()
+	const size = 200
+	for start := 0; start < len(orgs); start += size {
+		end := start + size
+		if end > len(orgs) {
+			end = len(orgs)
+		}
+		if err := r.attachDomainChunk(orgs[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *OrgRepository) attachDomainChunk(orgs []*models.Organization) error {
+	if len(orgs) == 0 {
+		return nil
+	}
+	args := make([]any, len(orgs))
+	holders := make([]string, len(orgs))
+	byID := make(map[string]*models.Organization, len(orgs))
+	for i, org := range orgs {
+		args[i] = org.ID
+		holders[i] = "?"
+		byID[org.ID] = org
+	}
+	rows, err := r.db.Query(`SELECT org_id, domain FROM organization_domains WHERE org_id IN (`+strings.Join(holders, ",")+`) ORDER BY domain`, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var orgID, domain string
+		if err := rows.Scan(&orgID, &domain); err != nil {
+			return err
+		}
+		org := byID[orgID]
+		if org == nil || domain == "" {
+			continue
 		}
 		org.Domains = append(org.Domains, domain)
 	}
-	return org, rows.Err()
+	return rows.Err()
 }

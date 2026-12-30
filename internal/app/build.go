@@ -132,6 +132,7 @@ func Build(cfg *config.Config, db *database.DB, q queue.Queue, shared *redis.Cli
 	if err != nil {
 		return nil, fmt.Errorf("failed to create OIDC handler: %w", err)
 	}
+	oidcHandler.SetClients(clientRepo)
 	oidcHandler.SetDataKey(dataKey)
 	oidcHandler.UseTokenVerifier()
 	tokenRepo.SetAccessVerifier(oidcHandler.AccessTokenJTI)

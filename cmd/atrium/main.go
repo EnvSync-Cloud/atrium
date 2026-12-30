@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/bravo68web/atrium/internal/app"
 	"github.com/bravo68web/atrium/internal/background"
@@ -22,6 +21,7 @@ import (
 	"github.com/bravo68web/atrium/internal/database"
 	"github.com/bravo68web/atrium/internal/log"
 	"github.com/bravo68web/atrium/internal/queue"
+	"github.com/bravo68web/atrium/internal/server"
 	"github.com/bravo68web/atrium/internal/telemetry"
 	"github.com/bravo68web/atrium/internal/version"
 	"github.com/redis/go-redis/v9"
@@ -196,15 +196,12 @@ func main() {
 		}
 	}
 
-	// HTTP server
 	httpServer := &http.Server{
-		Addr:         fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
-		Handler:      built.Mux,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  120 * time.Second,
-		TLSConfig:    tlsConfig,
+		Addr:      fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
+		Handler:   built.Mux,
+		TLSConfig: tlsConfig,
 	}
+	server.TuneHTTP(httpServer)
 
 	protocol := "http"
 	if cfg.Server.TLS.Enabled {

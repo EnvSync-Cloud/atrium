@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1133,8 +1135,6 @@ func hasDuplicateParams(r *http.Request) bool {
 
 func writeOAuthError(w http.ResponseWriter, status int, code, description, state string) {
 	defer telemetry.Step("oauth.writeOAuthError")()
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
 	response := map[string]string{
 		"error":             code,
 		"error_description": description,
@@ -1142,16 +1142,14 @@ func writeOAuthError(w http.ResponseWriter, status int, code, description, state
 	if state != "" {
 		response["state"] = state
 	}
-	_ = json.NewEncoder(w).Encode(response)
+	writeJSON(w, status, response)
 }
 
 func writeTokenError(w http.ResponseWriter, status int, code, description string) {
 	defer telemetry.Step("oauth.writeTokenError")()
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{
+	writeJSON(w, status, map[string]string{
 		"error":             code,
 		"error_description": description,
 	})
@@ -1160,55 +1158,42 @@ func writeTokenError(w http.ResponseWriter, status int, code, description string
 func writeTokenResponse(w http.ResponseWriter, accessToken, refreshToken string, expiresIn int, tokenType, scope string) {
 	defer telemetry.Step("oauth.writeTokenResponse")()
 	scope = service.PresentScope(scope)
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.WriteHeader(http.StatusOK)
-
-	response := map[string]interface{}{
+	response := map[string]any{
 		"access_token": accessToken,
 		"token_type":   tokenType,
 		"expires_in":   expiresIn,
 	}
-
 	if refreshToken != "" {
 		response["refresh_token"] = refreshToken
 	}
-
 	if scope != "" {
 		response["scope"] = scope
 	}
-
-	_ = json.NewEncoder(w).Encode(response)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	writeJSON(w, http.StatusOK, response)
 }
 
 func writeOIDCTokenResponse(w http.ResponseWriter, accessToken, refreshToken, idToken string, expiresIn int, tokenType, scope string) {
 	defer telemetry.Step("oauth.writeOIDCTokenResponse")()
 	scope = service.PresentScope(scope)
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.WriteHeader(http.StatusOK)
-
-	response := map[string]interface{}{
+	response := map[string]any{
 		"access_token": accessToken,
 		"token_type":   tokenType,
 		"expires_in":   expiresIn,
 	}
-
 	if refreshToken != "" {
 		response["refresh_token"] = refreshToken
 	}
-
 	if idToken != "" {
 		response["id_token"] = idToken
 	}
-
 	if scope != "" {
 		response["scope"] = scope
 	}
-
-	_ = json.NewEncoder(w).Encode(response)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	writeJSON(w, http.StatusOK, response)
 }
 
 func containsScope(scopes []string, target string) bool {
@@ -1221,9 +1206,28 @@ func containsScope(scopes []string, target string) bool {
 	return false
 }
 
+var oauthJSONPool = sync.Pool{New: func() any {
+	return bytes.NewBuffer(make([]byte, 0, 512))
+}}
+
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	defer telemetry.Step("oauth.writeJSON")()
+	buf := oauthJSONPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	err := json.NewEncoder(buf).Encode(data)
+	if err != nil {
+		if buf.Cap() <= 64*1024 {
+			oauthJSONPool.Put(buf)
+		}
+		http.Error(w, `{"error":"server_error"}`, http.StatusInternalServerError)
+		return
+	}
+	body := buf.Bytes()
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(data)
+	_, _ = w.Write(body)
+	if buf.Cap() <= 64*1024 {
+		oauthJSONPool.Put(buf)
+	}
 }

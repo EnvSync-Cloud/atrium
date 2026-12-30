@@ -64,7 +64,7 @@ func (s *Introspector) Introspect(caller *models.Client, raw, hint string) (*Int
 	if strings.TrimSpace(raw) == "" || s == nil || s.tokens == nil {
 		return inactive, nil
 	}
-	access, refresh := s.lookup(raw, hint)
+	access, refresh, username := s.lookup(raw, hint)
 	if access == nil && refresh == nil {
 		return inactive, nil
 	}
@@ -92,7 +92,8 @@ func (s *Introspector) Introspect(caller *models.Client, raw, hint string) (*Int
 	}
 	if userID != "" {
 		out.Sub = userID
-		if s.users != nil {
+		out.Username = username
+		if out.Username == "" && s.users != nil {
 			if user, err := s.users.GetByID(userID); err == nil && user != nil {
 				out.Username = user.Username
 			}
@@ -108,23 +109,23 @@ func (s *Introspector) Introspect(caller *models.Client, raw, hint string) (*Int
 	return out, nil
 }
 
-func (s *Introspector) lookup(raw, hint string) (*models.AccessToken, *models.RefreshToken) {
+func (s *Introspector) lookup(raw, hint string) (*models.AccessToken, *models.RefreshToken, string) {
 	defer telemetry.Step("service.Introspector.lookup")()
 	hint = strings.ToLower(strings.TrimSpace(hint))
 	if hint == "refresh_token" {
-		if rt, err := s.tokens.GetRefreshToken(raw); err == nil {
-			return nil, rt
+		if rt, username, err := s.tokens.GetRefreshForIntrospect(raw); err == nil {
+			return nil, rt, username
 		}
 	}
-	if at, err := s.tokens.GetAccessToken(raw); err == nil {
-		return at, nil
+	if at, username, err := s.tokens.GetAccessForIntrospect(raw); err == nil {
+		return at, nil, username
 	}
 	if hint != "refresh_token" {
-		if rt, err := s.tokens.GetRefreshToken(raw); err == nil {
-			return nil, rt
+		if rt, username, err := s.tokens.GetRefreshForIntrospect(raw); err == nil {
+			return nil, rt, username
 		}
 	}
-	return nil, nil
+	return nil, nil, ""
 }
 
 func (s *Introspector) allowed(caller *models.Client, tokenClient, resource string) bool {

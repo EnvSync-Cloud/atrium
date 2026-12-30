@@ -320,6 +320,9 @@ func (b *Backup) Restore(doc BackupDocument, dry, force bool) (RestoreResult, er
 	if err != nil {
 		return RestoreResult{}, err
 	}
+	if b.clients != nil {
+		b.clients.ForgetAll()
+	}
 	if len(doc.SigningKeys) > 0 && b.keys != nil {
 		if err := b.keys.Reload(); err != nil {
 			return RestoreResult{}, err
