@@ -190,10 +190,8 @@ func (h *Handler) HandleBCAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	response := map[string]interface{}{
+	response := map[string]any{
 		"auth_req_id": authReqID,
 		"expires_in":  expiresIn,
 		"interval":    interval,
@@ -201,7 +199,7 @@ func (h *Handler) HandleBCAuthorize(w http.ResponseWriter, r *http.Request) {
 	if bindingMessage != "" {
 		response["binding_message"] = bindingMessage
 	}
-	_ = json.NewEncoder(w).Encode(response)
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (h *Handler) HandleCIBAToken(w http.ResponseWriter, r *http.Request) {

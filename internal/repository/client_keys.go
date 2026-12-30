@@ -27,14 +27,22 @@ func (r *ClientRepository) InsertClientSigningKey(key ClientSigningKey) error {
 	_, err = r.db.Exec(`INSERT INTO client_signing_keys (client_id, kid, alg, status, private_pem, public_jwk, created_at)
 		VALUES (?, ?, ?, 'active', ?, ?, ?)`,
 		key.ClientID, key.Kid, key.Alg, sealed, key.PublicJWK, key.CreatedAt.UTC().Format(time.RFC3339))
-	return err
+	if err != nil {
+		return err
+	}
+	r.bumpPublication()
+	return nil
 }
 
 func (r *ClientRepository) RetireClientSigningKey(kid string, retire time.Time) error {
 	defer telemetry.Step("repository.ClientRepository.RetireClientSigningKey")()
 	_, err := r.db.Exec(`UPDATE client_signing_keys SET status = 'retired', retire_at = ? WHERE kid = ?`,
 		retire.UTC().Format(time.RFC3339), kid)
-	return err
+	if err != nil {
+		return err
+	}
+	r.bumpPublication()
+	return nil
 }
 
 func (r *ClientRepository) ActiveClientSigningKey(clientID string) (kid, alg string, ok bool, err error) {
@@ -78,7 +86,12 @@ func (r *ClientRepository) PublishClientJWKS(clientID, jwks, jwksURI string) err
 	defer telemetry.Step("repository.ClientRepository.PublishClientJWKS")()
 	_, err := r.db.Exec(`UPDATE clients SET jwks = ?, jwks_uri = ?, updated_at = ? WHERE id = ?`,
 		jwks, jwksURI, time.Now().UTC(), clientID)
-	return err
+	if err != nil {
+		return err
+	}
+	r.forgetClient(clientID)
+	r.bumpPublication()
+	return nil
 }
 
 // PublishedClientSigningKeys returns public keys that are active or still inside the retain window.
@@ -112,5 +125,9 @@ func (r *ClientRepository) PublishedClientSigningKeys(now time.Time) ([]ClientSi
 func (r *ClientRepository) DeleteClientSigningKeys(clientID string) error {
 	defer telemetry.Step("repository.ClientRepository.DeleteClientSigningKeys")()
 	_, err := r.db.Exec(`DELETE FROM client_signing_keys WHERE client_id = ?`, clientID)
-	return err
+	if err != nil {
+		return err
+	}
+	r.bumpPublication()
+	return nil
 }

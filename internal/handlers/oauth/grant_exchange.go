@@ -1,7 +1,6 @@
 package oauth
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -104,10 +103,8 @@ func (h *Handler) handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token":      accessToken,
 		"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
 		"token_type":        tokenType,
@@ -159,10 +156,8 @@ func writeGrantError(w http.ResponseWriter, err error) {
 
 func writeIDJAG(w http.ResponseWriter, token, scope string, expiresIn int) {
 	defer telemetry.Step("oauth.writeIDJAG")()
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
-	w.WriteHeader(http.StatusOK)
 	body := map[string]any{
 		"access_token":      token,
 		"issued_token_type": config.XAAIDJAGTokenType,
@@ -172,5 +167,5 @@ func writeIDJAG(w http.ResponseWriter, token, scope string, expiresIn int) {
 	if scope != "" {
 		body["scope"] = scope
 	}
-	_ = json.NewEncoder(w).Encode(body)
+	writeJSON(w, http.StatusOK, body)
 }

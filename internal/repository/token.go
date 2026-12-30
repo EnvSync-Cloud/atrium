@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -111,17 +112,21 @@ func (r *TokenRepository) GetAccessTokenByKey(key string) (*models.AccessToken, 
 }
 
 func (r *TokenRepository) accessByKey(key string) (*models.AccessToken, error) {
+	return scanAccess(r.db.QueryRow(`SELECT `+accessColumns+` FROM access_tokens WHERE token = ?`, key).Scan)
+}
+
+func scanAccess(scan func(dest ...any) error) (*models.AccessToken, error) {
+	defer telemetry.Step("repository.scanAccess")()
 	at := &models.AccessToken{}
 	var scopes string
 	var revoked bit
 	var issued dbTime
-	err := r.db.QueryRow(`SELECT `+accessColumns+` FROM access_tokens WHERE token = ?`, key).Scan(
+	if err := scan(
 		&at.ID, &at.Token, &at.ClientID, &at.UserID,
 		&scopes, &at.TokenType, &at.DPoPJKT, &at.CertThumbprint,
 		&at.ExpiresAt, &revoked,
 		&at.Resource, &issued, &at.JTI, &at.OrgID, &at.Act,
-	)
-	if err != nil {
+	); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(scopes), &at.Scopes); err != nil {
@@ -130,6 +135,32 @@ func (r *TokenRepository) accessByKey(key string) (*models.AccessToken, error) {
 	at.Revoked = revoked.Bool()
 	at.IssuedAt = issued.Time
 	return at, nil
+}
+
+const accessIntrospectColumns = `COALESCE(access_tokens.id, ''), access_tokens.token, access_tokens.client_id, access_tokens.user_id, access_tokens.scopes, access_tokens.token_type, access_tokens.dpop_jkt, COALESCE(access_tokens.cert_thumbprint, ''), access_tokens.expires_at, access_tokens.revoked,
+		COALESCE(access_tokens.resource, ''), access_tokens.iat, COALESCE(access_tokens.jti, ''), COALESCE(access_tokens.org_id, ''), COALESCE(access_tokens.act, '')`
+
+// GetAccessForIntrospect reads the access token and the username together.
+// Revocation still comes from the token row on every call.
+func (r *TokenRepository) GetAccessForIntrospect(presented string) (*models.AccessToken, string, error) {
+	defer telemetry.Step("repository.TokenRepository.GetAccessForIntrospect")()
+	key, err := r.presentedAccessKey(presented)
+	if err != nil {
+		return nil, "", err
+	}
+	var username string
+	row := r.db.QueryRow(`SELECT `+accessIntrospectColumns+`, COALESCE(users.username, '')
+		FROM access_tokens
+		LEFT JOIN users ON users.id = access_tokens.user_id
+		WHERE access_tokens.token = ?`, key)
+	at, err := scanAccess(func(dest ...any) error {
+		return row.Scan(append(dest, &username)...)
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	at.Token = presented
+	return at, username, nil
 }
 
 func (r *TokenRepository) RevokeAccessToken(presented string) error {
@@ -221,6 +252,26 @@ func scanRefresh(scan func(dest ...any) error) (*models.RefreshToken, error) {
 
 const refreshColumns = `COALESCE(id, ''), token, COALESCE(access_token, ''), client_id, user_id, scopes, COALESCE(family_id, ''), expires_at, revoked, COALESCE(resource, ''), iat, COALESCE(jti, ''), COALESCE(org_id, ''), COALESCE(act, '')`
 
+const refreshIntrospectColumns = `COALESCE(refresh_tokens.id, ''), refresh_tokens.token, COALESCE(refresh_tokens.access_token, ''), refresh_tokens.client_id, refresh_tokens.user_id, refresh_tokens.scopes, COALESCE(refresh_tokens.family_id, ''), refresh_tokens.expires_at, refresh_tokens.revoked, COALESCE(refresh_tokens.resource, ''), refresh_tokens.iat, COALESCE(refresh_tokens.jti, ''), COALESCE(refresh_tokens.org_id, ''), COALESCE(refresh_tokens.act, '')`
+
+// GetRefreshForIntrospect reads the refresh token and the username together.
+func (r *TokenRepository) GetRefreshForIntrospect(presented string) (*models.RefreshToken, string, error) {
+	defer telemetry.Step("repository.TokenRepository.GetRefreshForIntrospect")()
+	var username string
+	row := r.db.QueryRow(`SELECT `+refreshIntrospectColumns+`, COALESCE(users.username, '')
+		FROM refresh_tokens
+		LEFT JOIN users ON users.id = refresh_tokens.user_id
+		WHERE refresh_tokens.token = ?`, crypto.CredentialHash(presented))
+	rt, err := scanRefresh(func(dest ...any) error {
+		return row.Scan(append(dest, &username)...)
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	rt.Token = presented
+	return rt, username, nil
+}
+
 func compactJTI(token string) string {
 	defer telemetry.Step("repository.compactJTI")()
 	parts := strings.Split(token, ".")
@@ -287,28 +338,13 @@ func (r *TokenRepository) RevokeFamily(familyID string) error {
 	if familyID == "" {
 		return nil
 	}
-	rows, err := r.db.Query(`SELECT access_token FROM refresh_tokens WHERE family_id = ? AND access_token IS NOT NULL AND access_token != ''`, familyID)
-	if err != nil {
+	if _, err := r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE token IN (
+		SELECT access_token FROM refresh_tokens
+		WHERE family_id = ? AND COALESCE(access_token, '') != ''
+	)`, familyID); err != nil {
 		return err
 	}
-	defer func() { _ = rows.Close() }()
-	var access []string
-	for rows.Next() {
-		var token string
-		if err := rows.Scan(&token); err != nil {
-			return err
-		}
-		access = append(access, token)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, token := range access {
-		if _, err := r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE token = ?`, token); err != nil {
-			return err
-		}
-	}
-	_, err = r.db.Exec(`UPDATE refresh_tokens SET revoked = 1 WHERE family_id = ?`, familyID)
+	_, err := r.db.Exec(`UPDATE refresh_tokens SET revoked = 1 WHERE family_id = ?`, familyID)
 	return err
 }
 
@@ -362,40 +398,73 @@ func (r *TokenRepository) RevokeOtherFamilies(userID, keepAccessToken string) er
 			keepFamily = rt.FamilyID
 		}
 	}
-	rows, err := r.db.Query(`SELECT COALESCE(family_id, ''), COALESCE(access_token, '') FROM refresh_tokens WHERE user_id = ? AND revoked = 0`, userID)
+	var errs []error
+	if _, err := r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE token IN (
+		SELECT access_token FROM refresh_tokens
+		WHERE user_id = ? AND revoked = 0
+			AND COALESCE(family_id, '') != ''
+			AND COALESCE(family_id, '') != ?
+			AND COALESCE(access_token, '') != ''
+			AND access_token != ?
+	)`, userID, keepFamily, keepKey); err != nil {
+		errs = append(errs, err)
+	}
+	rows, err := r.db.Query(`SELECT DISTINCT family_id FROM refresh_tokens
+		WHERE user_id = ? AND revoked = 0 AND COALESCE(family_id, '') != '' AND COALESCE(family_id, '') != ?`, userID, keepFamily)
 	if err != nil {
-		return err
-	}
-	defer func() { _ = rows.Close() }()
-	type pair struct{ family, access string }
-	var pairs []pair
-	for rows.Next() {
-		var p pair
-		if err := rows.Scan(&p.family, &p.access); err != nil {
-			return err
-		}
-		pairs = append(pairs, p)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, p := range pairs {
-		if keepFamily != "" && p.family == keepFamily {
-			continue
-		}
-		if p.access != "" && p.access != keepKey {
-			_, _ = r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE token = ?`, p.access)
-		}
-		if p.family != "" {
-			_, _ = r.db.Exec(`UPDATE refresh_tokens SET revoked = 1 WHERE family_id = ?`, p.family)
-		}
-	}
-	if keepKey != "" {
-		_, err = r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE user_id = ? AND token != ?`, userID, keepKey)
+		errs = append(errs, err)
 	} else {
-		_, err = r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE user_id = ?`, userID)
+		var families []string
+		for rows.Next() {
+			var family string
+			if scanErr := rows.Scan(&family); scanErr != nil {
+				errs = append(errs, scanErr)
+				break
+			}
+			families = append(families, family)
+		}
+		if err := rows.Err(); err != nil {
+			errs = append(errs, err)
+		}
+		if err := rows.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		if err := r.revokeFamilies(families); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return err
+	var sweepErr error
+	if keepKey != "" {
+		_, sweepErr = r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE user_id = ? AND token != ?`, userID, keepKey)
+	} else {
+		_, sweepErr = r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE user_id = ?`, userID)
+	}
+	if sweepErr != nil {
+		errs = append(errs, sweepErr)
+	}
+	return errors.Join(errs...)
+}
+
+func (r *TokenRepository) revokeFamilies(ids []string) error {
+	const size = 200
+	var errs []error
+	for start := 0; start < len(ids); start += size {
+		end := start + size
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		holders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			holders[i] = "?"
+			args[i] = id
+		}
+		if _, err := r.db.Exec(`UPDATE refresh_tokens SET revoked = 1 WHERE family_id IN (`+strings.Join(holders, ",")+`)`, args...); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (r *TokenRepository) RevokeAllForClient(clientID, userID string) error {

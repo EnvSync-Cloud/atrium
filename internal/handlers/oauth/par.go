@@ -310,10 +310,8 @@ func (h *Handler) HandlePAR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, http.StatusCreated, map[string]any{
 		"request_uri": requestURI,
 		"expires_in":  int(h.cfg.Security.RequestURILifetime.Seconds()),
 	})

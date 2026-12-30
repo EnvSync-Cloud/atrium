@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bravo68web/atrium/internal/database"
@@ -12,11 +14,17 @@ import (
 	"github.com/bravo68web/atrium/internal/models"
 	"github.com/bravo68web/atrium/internal/telemetry"
 	"github.com/bravo68web/atrium/pkg/crypto"
+	"golang.org/x/sync/singleflight"
 )
 
 type ClientRepository struct {
-	db  database.SQL
-	key []byte
+	db     database.SQL
+	key    []byte
+	mu     sync.RWMutex
+	gen    uint64
+	cache  map[string]clientCacheEntry
+	pub    atomic.Uint64
+	flight singleflight.Group
 }
 
 // SetKey encrypts client secrets at rest. An empty key leaves the column unchanged.
@@ -25,6 +33,7 @@ func (r *ClientRepository) SetKey(key []byte) {
 		return
 	}
 	r.key = append([]byte(nil), key...)
+	r.ForgetAll()
 }
 
 // Seal returns the value to store for a client secret.
@@ -137,11 +146,19 @@ func (r *ClientRepository) Create(client *models.Client) error {
 		client.CreatedAt, client.UpdatedAt, boolInt(client.SkipConsent), encodeStringList(client.OptionalScopes),
 		client.LogoURI, client.ClientURI, client.TOSURI, client.PolicyURI,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	r.forgetClient(client.ID)
+	return nil
 }
 
 func (r *ClientRepository) GetByID(id string) (*models.Client, error) {
 	defer telemetry.Step("repository.ClientRepository.GetByID")()
+	return r.getCachedClient(id)
+}
+
+func (r *ClientRepository) loadClient(id string) (*models.Client, error) {
 	row := r.db.QueryRow(clientSelect+` WHERE id = ?`, id)
 	client, err := scanClient(row.Scan)
 	if err != nil {
@@ -212,7 +229,11 @@ func (r *ClientRepository) Update(client *models.Client) error {
 		boolInt(client.SkipConsent), encodeStringList(client.OptionalScopes),
 		client.LogoURI, client.ClientURI, client.TOSURI, client.PolicyURI, time.Now(), client.ID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	r.forgetClient(client.ID)
+	return nil
 }
 
 func subjectTypeOrPublic(value string) string {
@@ -247,13 +268,18 @@ func (r *ClientRepository) ResetSecret(id, plain string) error {
 	if n == 0 {
 		return sql.ErrNoRows
 	}
+	r.forgetClient(id)
 	return nil
 }
 
 func (r *ClientRepository) Delete(id string) error {
 	defer telemetry.Step("repository.ClientRepository.Delete")()
 	_, err := r.db.Exec("DELETE FROM clients WHERE id = ?", id)
-	return err
+	if err != nil {
+		return err
+	}
+	r.forgetClient(id)
+	return nil
 }
 
 const clientSelect = `SELECT id, secret, name, redirect_uris, grant_types, scopes,

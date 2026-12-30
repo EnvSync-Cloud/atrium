@@ -109,6 +109,7 @@ func (ks *KeySet) generate(alg string) error {
 	}
 	ks.mu.Lock()
 	ks.keys = append(ks.keys, item)
+	ks.epoch.Add(1)
 	ks.mu.Unlock()
 	if ks.db == nil {
 		return nil
@@ -140,6 +141,7 @@ func (ks *KeySet) Rotate(retain time.Duration) error {
 				ks.keys[i].RetireAt = retire
 			}
 		}
+		ks.epoch.Add(1)
 		ks.mu.Unlock()
 		if ks.db != nil {
 			_, err := ks.db.Exec(`UPDATE signing_keys SET status = 'retired', retire_at = ? WHERE kid = ?`, retire.Format(time.RFC3339), current.Kid)
@@ -236,6 +238,7 @@ func (ks *KeySet) Reload() error {
 	}
 	ks.mu.Lock()
 	ks.keys = next
+	ks.epoch.Add(1)
 	ks.mu.Unlock()
 	return nil
 }

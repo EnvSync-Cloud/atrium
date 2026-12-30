@@ -10,11 +10,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/bravo68web/atrium/internal/cache"
 	"github.com/bravo68web/atrium/internal/config"
@@ -35,6 +38,17 @@ type Handler struct {
 	checkDPoP   func(ctx context.Context, header, method, uri, accessToken string) (string, error)
 	fetchSector func(ctx context.Context, rawURL string) ([]byte, error)
 	sectorCache cache.Cache
+
+	docMu           sync.Mutex
+	jwksBody        cachedDoc
+	discoveryBody   cachedDoc
+	jwksFlight      singleflight.Group
+	discoveryFlight singleflight.Group
+}
+
+type cachedDoc struct {
+	key  string
+	body []byte
 }
 
 func (h *Handler) SetDPoPCheck(fn func(ctx context.Context, header, method, uri, accessToken string) (string, error)) {
@@ -45,9 +59,10 @@ func (h *Handler) SetDPoPCheck(fn func(ctx context.Context, header, method, uri,
 }
 
 type KeySet struct {
-	mu   sync.RWMutex
-	db   database.SQL
-	keys []storedKey
+	mu    sync.RWMutex
+	db    database.SQL
+	keys  []storedKey
+	epoch atomic.Uint64
 }
 
 type JWK struct {
@@ -108,22 +123,23 @@ func (h *Handler) OrgRole(orgID, userID string) string {
 	return h.orgRole(orgID, userID)
 }
 
-// orgStillGranted is false when the access token names an organization that
-// was deleted, or a user who is no longer a member. Tokens with no organization
+// orgStillGranted reports whether an access token's organization is still
+// granted. slug and role come from the same query. Tokens with no organization
 // stay valid. A stored token that was already revoked is rejected earlier.
-func (h *Handler) orgStillGranted(orgID, userID string) bool {
+// The result is not cached: membership and deletion must show up immediately.
+func (h *Handler) orgStillGranted(orgID, userID string) (slug, role string, ok bool) {
 	defer telemetry.Step("oidc.Handler.orgStillGranted")()
 	if h == nil || h.orgs == nil || orgID == "" {
-		return true
+		return "", "", true
 	}
-	if _, err := h.orgs.Get(orgID); err != nil {
-		return false
+	grant, err := h.orgs.VisibleMembership(orgID, userID)
+	if err != nil || !grant.Exists || (userID != "" && !grant.Member) {
+		return "", "", false
 	}
-	if userID == "" {
-		return true
+	if grant.Member {
+		role = grant.Role
 	}
-	member, err := h.orgs.IsMember(orgID, userID)
-	return err == nil && member
+	return grant.Slug, role, true
 }
 
 // TokenHash is the OIDC at_hash and c_hash value: the left half of SHA-256, base64url.
@@ -320,6 +336,19 @@ func (h *Handler) parseAccessToken(raw string) (jwt.MapClaims, error) {
 	return claims, nil
 }
 
+// SetClients shares the process client repository so a secret or redirect
+// update drops the cache the authorize and userinfo paths both read.
+func (h *Handler) SetClients(clients *repository.ClientRepository) {
+	defer telemetry.Step("oidc.Handler.SetClients")()
+	if h == nil || clients == nil {
+		return
+	}
+	h.clients = clients
+	h.docMu.Lock()
+	h.jwksBody = cachedDoc{}
+	h.docMu.Unlock()
+}
+
 // SetDataKey decrypts client secrets read by this handler.
 func (h *Handler) SetDataKey(key []byte) {
 	if h != nil && h.clients != nil {
@@ -441,29 +470,15 @@ func (h *Handler) identityClaims(ctx context.Context, clientID, userID, nonce st
 
 func (h *Handler) HandleJWKS(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("oidc.Handler.HandleJWKS")()
-	jwks := h.keySet.ToJWKS()
-	if h != nil && h.clients != nil {
-		extra, err := h.clients.PublishedClientSigningKeys(time.Now())
-		if err != nil {
-			http.Error(w, "jwks", http.StatusInternalServerError)
-			return
-		}
-		seen := map[string]bool{}
-		for _, key := range jwks.Keys {
-			seen[key.Kid] = true
-		}
-		for _, row := range extra {
-			var jwk JWK
-			if json.Unmarshal([]byte(row.PublicJWK), &jwk) != nil || jwk.Kid == "" || seen[jwk.Kid] {
-				continue
-			}
-			seen[jwk.Kid] = true
-			jwks.Keys = append(jwks.Keys, jwk)
-		}
+	body, err := h.jwksJSON()
+	if err != nil {
+		http.Error(w, "jwks", http.StatusInternalServerError)
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "public, max-age=60")
-	_ = json.NewEncoder(w).Encode(jwks)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
 }
 
 func (h *Handler) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
@@ -502,7 +517,8 @@ func (h *Handler) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 		writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "Token expired or revoked")
 		return
 	}
-	if !h.orgStillGranted(at.OrgID, at.UserID) {
+	orgSlug, orgRole, orgOK := h.orgStillGranted(at.OrgID, at.UserID)
+	if !orgOK {
 		writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "organization is not available")
 		return
 	}
@@ -545,13 +561,11 @@ func (h *Handler) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if at.OrgID != "" {
 		response["org_id"] = at.OrgID
-		if h.orgs != nil {
-			if org, err := h.orgs.Get(at.OrgID); err == nil && org != nil && org.Slug != "" {
-				response["org_slug"] = org.Slug
-			}
-			if role := h.orgRole(at.OrgID, user.ID); role != "" {
-				response["org_role"] = role
-			}
+		if orgSlug != "" {
+			response["org_slug"] = orgSlug
+		}
+		if orgRole != "" {
+			response["org_role"] = orgRole
 		}
 	}
 	mappings := []config.ClaimMapping{}
@@ -590,11 +604,11 @@ func (h *Handler) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if encrypted {
 		w.Header().Set("Content-Type", "application/jwt")
+		w.Header().Set("Content-Length", strconv.Itoa(len(sealed)))
 		_, _ = io.WriteString(w, sealed)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(response)
+	writeJSONValue(w, response)
 }
 
 func splitAuth(header string) (string, string) {
@@ -648,73 +662,11 @@ func (h *Handler) userInfoDPoP(w http.ResponseWriter, r *http.Request, at *model
 
 func (h *Handler) HandleDiscovery(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("oidc.Handler.HandleDiscovery")()
-	issuer := h.cfg.Security.Issuer
-	if issuer == "" {
-		issuer = fmt.Sprintf("http://localhost:%d", h.cfg.Server.Port)
-	}
-
-	discovery := map[string]interface{}{
-		"issuer":                                           issuer,
-		"authorization_endpoint":                           issuer + "/oauth/authorize",
-		"token_endpoint":                                   issuer + "/oauth/token",
-		"userinfo_endpoint":                                issuer + "/oidc/userinfo",
-		"jwks_uri":                                         issuer + "/oidc/jwks",
-		"revocation_endpoint":                              issuer + "/oauth/revoke",
-		"introspection_endpoint":                           issuer + "/oauth/introspect",
-		"device_authorization_endpoint":                    issuer + "/oauth/device",
-		"pushed_authorization_request_endpoint":            issuer + "/oauth/par",
-		"backchannel_authentication_endpoint":              issuer + "/oauth/bc-authorize",
-		"scopes_supported":                                 h.cfg.OIDC.SupportedScopes,
-		"response_types_supported":                         []string{"code", "token", "id_token", "code id_token", "code token", "code id_token token", "none"},
-		"response_modes_supported":                         []string{"query", "fragment", "form_post"},
-		"grant_types_supported":                            discoveryGrants(h.cfg),
-		"token_endpoint_auth_methods_supported":            h.cfg.OIDC.SupportedAuthMethods,
-		"token_endpoint_auth_signing_alg_values_supported": []string{"RS256", "ES256"},
-		"subject_types_supported":                          []string{"public", "pairwise"},
-		"id_token_signing_alg_values_supported":            []string{"RS256", "ES256"},
-		"id_token_encryption_alg_values_supported":         []string{encAlgRSAOAEP256},
-		"id_token_encryption_enc_values_supported":         []string{encA256GCM},
-		"userinfo_encryption_alg_values_supported":         []string{encAlgRSAOAEP256},
-		"userinfo_encryption_enc_values_supported":         []string{encA256GCM},
-		"code_challenge_methods_supported":                 []string{"S256", "plain"},
-		"claims_supported":                                 h.cfg.OIDC.SupportedClaims,
-		"claims_parameter_supported":                       true,
-		"request_parameter_supported":                      true,
-		"request_uri_parameter_supported":                  true,
-		"request_object_signing_alg_values_supported":      []string{"RS256", "ES256"},
-		"require_pushed_authorization_requests":            false,
-		"backchannel_token_delivery_modes_supported":       []string{"poll"},
-		"backchannel_user_code_parameter_supported":        false,
-		"tls_client_certificate_bound_access_tokens":       h.cfg.Security.MTLS.CertBinding,
-		"dpop_signing_alg_values_supported":                []string{"ES256", "RS256"},
-		"authorization_response_iss_parameter_supported":   true,
-		"end_session_endpoint":                             issuer + "/oauth/logout",
-		"backchannel_logout_supported":                     true,
-		"backchannel_logout_session_supported":             true,
-	}
-	if h.cfg.Registration.DCREnabled {
-		discovery["registration_endpoint"] = issuer + "/oauth/register"
-	}
-	if h.cfg.Registration.CIMDEnabled {
-		discovery["client_id_metadata_document_supported"] = true
-	}
-
-	if h.cfg.XAA.Enabled {
-		discovery["authorization_grant_profiles_supported"] = []string{config.XAAIDJAGProfile}
-	}
-
-	// Add mTLS endpoint aliases if mTLS is enabled
-	if h.cfg.Security.MTLS.Enabled && h.cfg.Server.TLS.Enabled {
-		mtlsIssuer := fmt.Sprintf("https://localhost:%d", h.cfg.Server.Port)
-		discovery["mtls_endpoint_aliases"] = map[string]string{
-			"token_endpoint":         mtlsIssuer + "/oauth/token",
-			"revocation_endpoint":    mtlsIssuer + "/oauth/revoke",
-			"introspection_endpoint": mtlsIssuer + "/oauth/introspect",
-		}
-	}
-
+	body := h.discoveryJSON()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(discovery)
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
 }
 
 func (h *Handler) HandleASMetadata(w http.ResponseWriter, r *http.Request) {

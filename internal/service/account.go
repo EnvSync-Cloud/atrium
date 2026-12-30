@@ -597,7 +597,9 @@ func (a *AccountService) RequestIP(r *http.Request) string {
 
 func (a *AccountService) afterCredentialChange(userID, keepAccess, keepSID string) {
 	defer telemetry.Step("service.AccountService.afterCredentialChange")()
-	_ = a.tokens.RevokeOtherFamilies(userID, keepAccess)
+	if err := a.tokens.RevokeOtherFamilies(userID, keepAccess); err != nil {
+		log.Printf("revoke tokens for %s: %v", userID, err)
+	}
 	sids, err := a.sessions.RevokeAllExcept(userID, keepSID)
 	if err != nil {
 		log.Printf("revoke sessions for %s: %v", userID, err)
