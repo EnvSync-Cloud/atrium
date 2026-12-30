@@ -929,6 +929,13 @@ func (c *WebController) HandleSocialStart(w http.ResponseWriter, r *http.Request
 	}
 	authURL, err := c.social.Begin(r.Context(), chi.URLParam(r, "provider"), params)
 	if errors.Is(err, service.ErrSocialProviderNotFound) {
+		// A consumer app that passed an allowlisted return_to must not be
+		// stranded on an Atrium 404 when the operator simply hasn't enabled
+		// the provider yet. Send the error back to the landing page.
+		if returnTo != "" {
+			c.socialReturnError(w, r, returnTo, "", chi.URLParam(r, "provider"), "provider_not_found")
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -985,6 +992,17 @@ func (c *WebController) HandleSocialCallback(w http.ResponseWriter, r *http.Requ
 		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
 			"Error": "An account with this email already exists. Sign in with your password.",
 		})
+	case errors.Is(err, service.ErrSocialEmailMissing):
+		if headless {
+			// Benign outcome — the subject came back with no verified email so
+			// Atrium refused to mint a directory user. Hand the ticket back so
+			// the consumer app can surface the right copy on the same card.
+			c.socialReturn(w, r, returnTo, id, result, "email_missing")
+			return
+		}
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": "Your provider didn't return a verified email. Sign in another way.",
+		})
 	case errors.Is(err, service.ErrSocialAccountDisabled):
 		if headless {
 			c.socialReturnError(w, r, returnTo, "", id, "account_disabled")
@@ -1021,8 +1039,23 @@ func (c *WebController) HandleSocialCallback(w http.ResponseWriter, r *http.Requ
 // socialReturn issues a one-shot ticket carrying the social outcome and
 // 302s to the consumer app. `errorCode` is empty on success and set for
 // benign outcomes the app must still handle headlessly.
+//
+// On success (errorCode == "" and a resolved user) we also establish an
+// Atrium session before the redirect: the consumer app will typically call
+// `/oauth/authorize` next, and without a session that hop would land on the
+// login page even though the subject just authenticated via the IdP. The
+// cookie is set on the Atrium origin as part of this same response; the
+// browser carries it on the follow-up authorize request.
 func (c *WebController) socialReturn(w http.ResponseWriter, r *http.Request, returnTo, provider string, result service.SocialResult, errorCode string) {
 	defer telemetry.Step("controller.WebController.socialReturn")()
+	if errorCode == "" && result.User != nil && c.oauthHandler != nil {
+		// A session failure here must not block the handoff — the consumer
+		// app can still start a fresh sign-in from the returned profile.
+		_ = c.oauthHandler.SetSessionRequest(w, r, result.User.ID, result.User.Username, true)
+		if c.account != nil {
+			c.account.Record(result.User, r, true, false)
+		}
+	}
 	ticket, err := c.social.IssueTicket(provider, result, errorCode, returnTo)
 	if err != nil {
 		http.Error(w, "could not issue ticket", http.StatusInternalServerError)
@@ -1090,6 +1123,7 @@ func (c *WebController) HandleSocialTicketExchange(w http.ResponseWriter, r *htt
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"provider":       result.Provider,
+		"user_id":        result.UserID,
 		"subject":        result.Subject,
 		"email":          result.Email,
 		"email_verified": result.EmailVerified,

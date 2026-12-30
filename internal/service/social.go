@@ -24,6 +24,10 @@ var (
 	ErrSocialRegistrationDisabled = errors.New("social registration is disabled")
 	ErrSocialEmailInUse           = errors.New("email already registered")
 	ErrSocialAccountDisabled      = errors.New("account disabled")
+	// Returned when the upstream profile has no email or an unverified one. We
+	// refuse to mint a directory user without a verified address so later
+	// linking (OTP, membership lookup) has a source of truth.
+	ErrSocialEmailMissing = errors.New("social profile missing verified email")
 )
 
 // SocialButton is one link on the login page.
@@ -53,7 +57,12 @@ const SocialTicketTTL = 2 * time.Minute
 // SocialTicketResult is the payload consumer apps receive from the ticket
 // exchange endpoint. It is only ever returned once (single-use).
 type SocialTicketResult struct {
-	Provider      string
+	Provider string
+	// UserID is the Atrium directory user id. Set only on a success ticket
+	// (or when Atrium already had a user for this subject). Distinct from
+	// Subject, which is the provider-side account id. Consumer apps that
+	// look up memberships must key on UserID, not Subject.
+	UserID        string
 	Subject       string
 	Email         string
 	EmailVerified bool
@@ -163,7 +172,7 @@ func (s *SocialService) Begin(ctx context.Context, id string, params map[string]
 // Complete exchanges the code and finds or creates the local user.
 func (s *SocialService) Complete(ctx context.Context, id, code, state string) (SocialResult, error) {
 	defer telemetry.Step("service.SocialService.Complete")()
-	if code == "" || state == "" {
+	if state == "" {
 		return SocialResult{}, ErrSocialState
 	}
 	raw, ok := s.provider(id)
@@ -174,8 +183,15 @@ func (s *SocialService) Complete(ctx context.Context, id, code, state string) (S
 	if err != nil {
 		return SocialResult{}, ErrSocialState
 	}
+	// Even on a provider denial (error=access_denied&state=...) or an expired
+	// row we return the stored params so the callback can honour the allowlisted
+	// envsync_return_to and 302 back to the consumer app with an error ticket
+	// instead of rendering Atrium HTML.
 	if time.Now().After(row.ExpiresAt) {
-		return SocialResult{}, ErrSocialState
+		return SocialResult{Params: row.Params}, ErrSocialState
+	}
+	if code == "" {
+		return SocialResult{Params: row.Params}, ErrSocialState
 	}
 	resolved, err := social.Resolve(raw)
 	if err != nil {
@@ -260,6 +276,7 @@ func (s *SocialService) ExchangeTicket(ticket string) (SocialTicketResult, error
 	}
 	return SocialTicketResult{
 		Provider:      row.Provider,
+		UserID:        row.UserID,
 		Subject:       row.Subject,
 		Email:         row.Email,
 		EmailVerified: row.EmailVerified,
@@ -285,14 +302,18 @@ func (s *SocialService) findOrCreate(provider string, profile social.Profile) (*
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	if profile.Email != "" {
-		existing, err := s.userRepo.GetByEmail(profile.Email)
-		if err == nil && existing != nil {
-			return nil, ErrSocialEmailInUse
-		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
+	// A directory user cannot be created without a verified email: the consumer
+	// app would have nothing to link against on OTP, and silent registration on
+	// an unverified address is an account-takeover vector.
+	if profile.Email == "" || !profile.EmailVerified {
+		return nil, ErrSocialEmailMissing
+	}
+	existing, err := s.userRepo.GetByEmail(profile.Email)
+	if err == nil && existing != nil {
+		return nil, ErrSocialEmailInUse
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
 	}
 	// Split the two flags: `disable_registration` closes password sign-up, but
 	// social sign-up is gated separately by `disable_social_registration`. This

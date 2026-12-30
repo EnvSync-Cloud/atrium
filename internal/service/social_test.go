@@ -131,8 +131,98 @@ func TestSocialTicketIssueAndExchange(t *testing.T) {
 	if !payload.EmailVerified {
 		t.Fatal("verified email bit was lost")
 	}
+	// Consumer apps look up EnvSync memberships by directory user id, not the
+	// provider-side subject. The exchange payload must surface Atrium's user id.
+	if payload.UserID == "" || payload.UserID != result.User.ID {
+		t.Fatalf("payload.UserID = %q, want %q", payload.UserID, result.User.ID)
+	}
 	if _, err := svc.ExchangeTicket(ticket); err == nil {
 		t.Fatal("ticket was reusable")
+	}
+}
+
+// Provider denial (access_denied + state, no code) must preserve the stored
+// params — including envsync_return_to — so the callback can 302 back to the
+// consumer app instead of rendering Atrium HTML.
+func TestSocialCompleteEmptyCodeReturnsParams(t *testing.T) {
+	upstream := socialUserInfoServer(t)
+	defer upstream.Close()
+	svc, _, _ := newSocialTest(t, upstream, config.DefaultConfig())
+	authURL, err := svc.Begin(context.Background(), "acme", map[string]string{
+		EnvsyncReturnParam: "https://envsync.cloud/auth",
+		"client_id":        "app",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := u.Query().Get("state")
+	result, err := svc.Complete(context.Background(), "acme", "", state)
+	if err != ErrSocialState {
+		t.Fatalf("err = %v", err)
+	}
+	if result.Params[EnvsyncReturnParam] != "https://envsync.cloud/auth" {
+		t.Fatalf("params = %+v", result.Params)
+	}
+}
+
+// An empty or unverified upstream email must not create a directory user.
+// Linking (OTP, tenant resolution) has no source of truth without a verified
+// address, and silent registration on an unverified one is a takeover vector.
+func TestSocialRefusesUnverifiedEmail(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "tok"})
+		case "/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub": "user-1", "email": "ada@example.com", "email_verified": false, "preferred_username": "ada",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	svc, users, _ := newSocialTest(t, upstream, config.DefaultConfig())
+	result, _, err := beginAndComplete(t, svc, "code-unverified")
+	if err != ErrSocialEmailMissing {
+		t.Fatalf("err = %v", err)
+	}
+	// Profile is still carried so the ticket can surface the email the subject
+	// typed on the provider — the landing can retry OTP against it.
+	if result.Profile.Email != "ada@example.com" {
+		t.Fatalf("profile.Email = %q", result.Profile.Email)
+	}
+	list, listErr := users.ListUsers()
+	if listErr != nil || len(list) != 0 {
+		t.Fatalf("users=%v err=%v", list, listErr)
+	}
+}
+
+func TestSocialRefusesEmptyEmail(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "tok"})
+		case "/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub": "user-1", "preferred_username": "ada",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	svc, users, _ := newSocialTest(t, upstream, config.DefaultConfig())
+	if _, _, err := beginAndComplete(t, svc, "code-empty-email"); err != ErrSocialEmailMissing {
+		t.Fatalf("err = %v", err)
+	}
+	list, listErr := users.ListUsers()
+	if listErr != nil || len(list) != 0 {
+		t.Fatalf("users=%v err=%v", list, listErr)
 	}
 }
 
