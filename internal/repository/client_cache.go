@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/bravo68web/atrium/internal/models"
@@ -51,12 +52,13 @@ func (r *ClientRepository) forgetClient(id string) {
 		return
 	}
 	r.mu.Lock()
+	prev := r.gen
 	r.gen++
 	if r.cache != nil {
 		delete(r.cache, id)
 	}
 	r.mu.Unlock()
-	r.flight.Forget("client:" + id)
+	r.flight.Forget(fmt.Sprintf("%d:%s", prev, id))
 }
 
 func (r *ClientRepository) getCachedClient(id string) (*models.Client, error) {
@@ -69,7 +71,11 @@ func (r *ClientRepository) getCachedClient(id string) (*models.Client, error) {
 	if client, ok := r.cachedClient(id); ok {
 		return cloneClient(client), nil
 	}
-	v, err, _ := r.flight.Do("client:"+id, func() (any, error) {
+	// Key the flight by the generation captured when this lookup starts.
+	// A lookup that starts after ForgetAll must not join a load that started
+	// before it. rememberClient still drops the result when gen moved on.
+	gen := r.generation()
+	v, err, _ := r.flight.Do(fmt.Sprintf("%d:%s", gen, id), func() (any, error) {
 		if client, ok := r.cachedClient(id); ok {
 			return client, nil
 		}
@@ -138,10 +144,21 @@ func cloneClient(in *models.Client) *models.Client {
 		return nil
 	}
 	out := *in
-	out.RedirectURIs = append([]string(nil), in.RedirectURIs...)
-	out.GrantTypes = append([]string(nil), in.GrantTypes...)
-	out.Scopes = append([]string(nil), in.Scopes...)
-	out.OptionalScopes = append([]string(nil), in.OptionalScopes...)
-	out.PostLogoutRedirectURIs = append([]string(nil), in.PostLogoutRedirectURIs...)
+	out.RedirectURIs = cloneStringSlice(in.RedirectURIs)
+	out.GrantTypes = cloneStringSlice(in.GrantTypes)
+	out.Scopes = cloneStringSlice(in.Scopes)
+	out.OptionalScopes = cloneStringSlice(in.OptionalScopes)
+	out.PostLogoutRedirectURIs = cloneStringSlice(in.PostLogoutRedirectURIs)
 	return &out
+}
+
+// cloneStringSlice keeps a nil slice nil and an empty slice empty.
+// append onto a nil destination collapses both to nil, which HandleGetClient encodes as null.
+func cloneStringSlice(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
 }

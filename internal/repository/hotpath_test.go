@@ -2,8 +2,11 @@ package repository
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -192,6 +195,211 @@ func TestRevokeFamilyAndOtherFamilies(t *testing.T) {
 	kept, err = tokens.GetAccessToken("keep-access")
 	if err != nil || !kept.Revoked {
 		t.Fatalf("family revoke %+v %v", kept, err)
+	}
+}
+
+type queryFailDB struct {
+	database.SQL
+	match string
+	err   error
+}
+
+func (q queryFailDB) Query(query string, args ...any) (*sql.Rows, error) {
+	if strings.Contains(query, q.match) {
+		return nil, q.err
+	}
+	return q.SQL.Query(query, args...)
+}
+
+func TestRevokeOtherFamiliesContinuesAfterFamilySelectError(t *testing.T) {
+	db := testDB(t)
+	now := time.Now().UTC()
+	if err := NewClientRepository(db).Create(&models.Client{
+		ID: "app", Secret: "secret", Name: "App", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Now().Add(time.Hour)
+	base := NewTokenRepository(db)
+	for _, token := range []string{"keep-access", "orphan-access", "drop-access"} {
+		if err := base.SaveAccessToken(&models.AccessToken{
+			Token: token, ClientID: "app", UserID: "user-1", Scopes: []string{"openid"}, ExpiresAt: exp,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := base.SaveRefreshToken(&models.RefreshToken{
+		Token: "keep-refresh", AccessToken: "keep-access", ClientID: "app", UserID: "user-1", FamilyID: "fam-keep",
+		Scopes: []string{"openid"}, ExpiresAt: exp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.SaveRefreshToken(&models.RefreshToken{
+		Token: "drop-refresh", AccessToken: "drop-access", ClientID: "app", UserID: "user-1", FamilyID: "fam-drop",
+		Scopes: []string{"openid"}, ExpiresAt: exp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	selectErr := errors.New("family select failed")
+	tokens := NewTokenRepository(queryFailDB{SQL: db, match: "SELECT DISTINCT family_id", err: selectErr})
+	if err := tokens.RevokeOtherFamilies("user-1", "keep-access"); !errors.Is(err, selectErr) {
+		t.Fatalf("err = %v", err)
+	}
+	kept, err := base.GetAccessToken("keep-access")
+	if err != nil || kept.Revoked {
+		t.Fatalf("kept %+v %v", kept, err)
+	}
+	orphan, err := base.GetAccessToken("orphan-access")
+	if err != nil || !orphan.Revoked {
+		t.Fatalf("user-wide sweep did not run %+v %v", orphan, err)
+	}
+	dropped, err := base.GetRefreshToken("drop-refresh")
+	if err != nil || dropped.Revoked {
+		t.Fatalf("family loop ran after the select failed %+v %v", dropped, err)
+	}
+}
+
+func TestCloneClientKeepsNilAndEmptySlices(t *testing.T) {
+	empty := cloneClient(&models.Client{
+		RedirectURIs: []string{}, GrantTypes: []string{}, Scopes: []string{},
+	})
+	if empty.RedirectURIs == nil || empty.GrantTypes == nil || empty.Scopes == nil {
+		t.Fatalf("empty slices became nil: uris %#v grants %#v scopes %#v", empty.RedirectURIs, empty.GrantTypes, empty.Scopes)
+	}
+	absent := cloneClient(&models.Client{})
+	if absent.RedirectURIs != nil || absent.GrantTypes != nil || absent.Scopes != nil {
+		t.Fatalf("nil slices became empty: uris %#v grants %#v scopes %#v", absent.RedirectURIs, absent.GrantTypes, absent.Scopes)
+	}
+	raw, err := json.Marshal(empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"redirect_uris":[]`, `"grant_types":[]`, `"scopes":[]`} {
+		if !strings.Contains(string(raw), field) {
+			t.Fatalf("marshal %s missing %s", raw, field)
+		}
+	}
+}
+
+func TestClientCachePreservesEmptySlices(t *testing.T) {
+	db := testDB(t)
+	repo := NewClientRepository(db)
+	now := time.Now().UTC()
+	if err := repo.Create(&models.Client{
+		ID: "empty", Secret: "secret", Name: "Empty",
+		RedirectURIs: []string{}, GrantTypes: []string{}, Scopes: []string{},
+		RegistrationSource: "management", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"miss", "hit"} {
+		got, err := repo.GetByID("empty")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.RedirectURIs == nil || got.GrantTypes == nil || got.Scopes == nil {
+			t.Fatalf("%s emptied slices: uris %#v grants %#v scopes %#v", path, got.RedirectURIs, got.GrantTypes, got.Scopes)
+		}
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{`"redirect_uris":[]`, `"grant_types":[]`, `"scopes":[]`} {
+			if !strings.Contains(string(raw), field) {
+				t.Fatalf("%s marshal %s missing %s", path, raw, field)
+			}
+		}
+	}
+}
+
+type holdClientRead struct {
+	database.SQL
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+}
+
+func (h *holdClientRead) QueryRow(query string, args ...any) database.Row {
+	row := h.SQL.QueryRow(query, args...)
+	if !strings.Contains(query, "FROM clients") || !strings.Contains(query, "WHERE id = ?") {
+		return row
+	}
+	hold := false
+	h.once.Do(func() { hold = true })
+	if !hold {
+		return row
+	}
+	return holdScanRow{inner: row, started: h.started, release: h.release}
+}
+
+type holdScanRow struct {
+	inner   database.Row
+	started chan struct{}
+	release chan struct{}
+}
+
+func (r holdScanRow) Scan(dest ...any) error {
+	err := r.inner.Scan(dest...)
+	close(r.started)
+	<-r.release
+	return err
+}
+
+func TestClientLookupAfterForgetAllSkipsEarlierFlight(t *testing.T) {
+	db := testDB(t)
+	release := make(chan struct{})
+	var closeRelease sync.Once
+	unlock := func() { closeRelease.Do(func() { close(release) }) }
+	t.Cleanup(unlock)
+	gate := &holdClientRead{SQL: db, started: make(chan struct{}), release: release}
+	repo := NewClientRepository(gate)
+	now := time.Now().UTC()
+	if err := repo.Create(&models.Client{
+		ID: "app", Secret: "secret", Name: "App", RedirectURIs: []string{"https://app.example/cb"},
+		GrantTypes: []string{"authorization_code"}, Scopes: []string{"openid"},
+		RegistrationSource: "management", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		_, _ = repo.GetByID("app")
+	}()
+	select {
+	case <-gate.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first lookup did not reach the client read")
+	}
+	if _, err := db.Exec(`UPDATE clients SET name = 'restored' WHERE id = 'app'`); err != nil {
+		t.Fatal(err)
+	}
+	repo.ForgetAll()
+	secondDone := make(chan *models.Client, 1)
+	secondErr := make(chan error, 1)
+	go func() {
+		got, err := repo.GetByID("app")
+		if err != nil {
+			secondErr <- err
+			return
+		}
+		secondDone <- got
+	}()
+	select {
+	case err := <-secondErr:
+		t.Fatal(err)
+	case got := <-secondDone:
+		if got.Name != "restored" {
+			t.Fatalf("lookup after ForgetAll joined the earlier flight: %+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("lookup after ForgetAll joined the in-flight load from before ForgetAll")
+	}
+	unlock()
+	select {
+	case <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first lookup did not finish")
 	}
 }
 

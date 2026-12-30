@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -397,6 +398,7 @@ func (r *TokenRepository) RevokeOtherFamilies(userID, keepAccessToken string) er
 			keepFamily = rt.FamilyID
 		}
 	}
+	var errs []error
 	if _, err := r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE token IN (
 		SELECT access_token FROM refresh_tokens
 		WHERE user_id = ? AND revoked = 0
@@ -405,42 +407,47 @@ func (r *TokenRepository) RevokeOtherFamilies(userID, keepAccessToken string) er
 			AND COALESCE(access_token, '') != ''
 			AND access_token != ?
 	)`, userID, keepFamily, keepKey); err != nil {
-		return err
+		errs = append(errs, err)
 	}
 	rows, err := r.db.Query(`SELECT DISTINCT family_id FROM refresh_tokens
 		WHERE user_id = ? AND revoked = 0 AND COALESCE(family_id, '') != '' AND COALESCE(family_id, '') != ?`, userID, keepFamily)
 	if err != nil {
-		return err
-	}
-	var families []string
-	for rows.Next() {
-		var family string
-		if err := rows.Scan(&family); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		families = append(families, family)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := r.revokeFamilies(families); err != nil {
-		return err
-	}
-	if keepKey != "" {
-		_, err = r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE user_id = ? AND token != ?`, userID, keepKey)
+		errs = append(errs, err)
 	} else {
-		_, err = r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE user_id = ?`, userID)
+		var families []string
+		for rows.Next() {
+			var family string
+			if scanErr := rows.Scan(&family); scanErr != nil {
+				errs = append(errs, scanErr)
+				break
+			}
+			families = append(families, family)
+		}
+		if err := rows.Err(); err != nil {
+			errs = append(errs, err)
+		}
+		if err := rows.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		if err := r.revokeFamilies(families); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return err
+	var sweepErr error
+	if keepKey != "" {
+		_, sweepErr = r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE user_id = ? AND token != ?`, userID, keepKey)
+	} else {
+		_, sweepErr = r.db.Exec(`UPDATE access_tokens SET revoked = 1 WHERE user_id = ?`, userID)
+	}
+	if sweepErr != nil {
+		errs = append(errs, sweepErr)
+	}
+	return errors.Join(errs...)
 }
 
 func (r *TokenRepository) revokeFamilies(ids []string) error {
 	const size = 200
+	var errs []error
 	for start := 0; start < len(ids); start += size {
 		end := start + size
 		if end > len(ids) {
@@ -454,10 +461,10 @@ func (r *TokenRepository) revokeFamilies(ids []string) error {
 			args[i] = id
 		}
 		if _, err := r.db.Exec(`UPDATE refresh_tokens SET revoked = 1 WHERE family_id IN (`+strings.Join(holders, ",")+`)`, args...); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *TokenRepository) RevokeAllForClient(clientID, userID string) error {
