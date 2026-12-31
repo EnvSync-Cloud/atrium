@@ -430,6 +430,10 @@ func (h *Handler) issueAuthorizationResponse(w http.ResponseWriter, r *http.Requ
 		if state != "" {
 			params.Set("state", state)
 		}
+		if responseMode == "fragment" {
+			http.Redirect(w, r, redirectURI+"#"+params.Encode(), http.StatusFound)
+			return
+		}
 		separator := "?"
 		if strings.Contains(redirectURI, "?") {
 			separator = "&"
@@ -624,15 +628,10 @@ func (h *Handler) issueAuthorizationResponse(w http.ResponseWriter, r *http.Requ
 	}
 
 	if needsCode && !needsToken && !needsIDToken {
-		// Code only - use query parameter. The fragment stops a browser from
-		// reattaching an attacker-controlled fragment.
-		redirectTo := redirectURI
-		if strings.Contains(redirectTo, "?") {
-			redirectTo += "&" + params.Encode()
-		} else {
-			redirectTo += "?" + params.Encode()
-		}
-		http.Redirect(w, r, withFragmentShield(redirectTo), http.StatusFound)
+		// Code only. query (the default) keeps the code in the query string and
+		// adds an inert fragment so a browser cannot reattach its own.
+		// response_mode=fragment puts the code in the fragment for social and SSO.
+		http.Redirect(w, r, codeResponseLocation(redirectURI, responseMode, params), http.StatusFound)
 		return
 	}
 
@@ -669,6 +668,22 @@ func withFragmentShield(raw string) string {
 		return raw
 	}
 	return raw + "#_"
+}
+
+// codeResponseLocation places an authorization-code success.
+// fragment is the only mode that moves a code-only response out of the query.
+// Every other mode, including an omitted mode, stays on the query string.
+func codeResponseLocation(redirectURI, responseMode string, params url.Values) string {
+	if responseMode == "fragment" {
+		return redirectURI + "#" + params.Encode()
+	}
+	redirectTo := redirectURI
+	if strings.Contains(redirectTo, "?") {
+		redirectTo += "&" + params.Encode()
+	} else {
+		redirectTo += "?" + params.Encode()
+	}
+	return withFragmentShield(redirectTo)
 }
 
 // rejectDuplicateAuthorize refuses a repeated parameter. When the client and

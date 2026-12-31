@@ -883,6 +883,81 @@ paths:
         "404":
           description: Not signed in, unknown client, or logo could not be fetched safely
 
+  /oauth/password-code:
+    post:
+      tags: [OAuth 2.0]
+      summary: Confidential password to an authorization code
+      description: |
+        Mints one short-lived, single-use authorization code for an authenticated confidential
+        client. This is not the password grant. The client must require DPoP-bound access tokens
+        (`dpop_bound_access_tokens`). The JSON body is `username`, `password`,
+        `client_id`, `redirect_uri`, `code_challenge`, `code_challenge_method` (`S256` only),
+        and `scope`. Authenticate the client with HTTP Basic. `client_id` must match that
+        client, and `redirect_uri` must be registered. Public clients, and confidential clients
+        that do not require DPoP, are rejected.
+
+        The password check, lockout recording, migration accounts, and MFA rules follow browser
+        login. `security.mfa.required`, or an authenticator already enrolled, returns
+        `mfa_required` and no code. The route does not accept a TOTP code and does not grant
+        `step_up`. Success is `{"code":"..."}` only. Redeem the code at `/oauth/token` with
+        PKCE and a DPoP proof. Passwords and the code are not written to logs.
+      operationId: passwordCode
+      security:
+        - basicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - username
+                - password
+                - client_id
+                - redirect_uri
+                - code_challenge
+                - code_challenge_method
+                - scope
+              properties:
+                username:
+                  type: string
+                  description: Login identifier used by the browser form
+                password:
+                  type: string
+                  format: password
+                client_id:
+                  type: string
+                  description: Must match the HTTP Basic client id
+                redirect_uri:
+                  type: string
+                  description: Registered redirect URI the code is bound to
+                code_challenge:
+                  type: string
+                  description: RFC 7636 S256 challenge, 43 unpadded base64url characters
+                code_challenge_method:
+                  type: string
+                  enum: [S256]
+                scope:
+                  type: string
+                  description: Space-delimited scopes the client is allowed to request
+      responses:
+        "200":
+          description: Authorization code only. No access or refresh token.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                properties:
+                  code:
+                    type: string
+        "400":
+          description: invalid_request, invalid_grant, invalid_scope, or unauthorized_client (including a client that does not require DPoP-bound access tokens)
+        "401":
+          description: invalid_client, including a public client or a mismatched client_id
+        "403":
+          description: mfa_required, migration_required, or interaction_required
+
   /oauth/token:
     post:
       tags: [OAuth 2.0]
@@ -900,6 +975,12 @@ paths:
         - **jwt-bearer**: Redeem an ID-JAG when `xaa.enabled` is true. The grant is rejected while the flag is off
 
         Client can authenticate via HTTP Basic auth or `client_id`/`client_secret` in the body.
+
+        DPoP refresh keeps the key bound to the refresh token. To rotate it, send header `DPoP`
+        signed by the current key with claim `dpop_jkt` set to the new key's RFC 7638 thumbprint,
+        and header `DPoP-Bind` signed by the new key with claim `prev_jkt` set to the current
+        thumbprint. Both proofs are `dpop+jwt` for `POST` on this endpoint. A refresh token
+        presented with only a new key is rejected and is not revoked.
       operationId: token
       security:
         - basicAuth: []

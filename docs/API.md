@@ -70,6 +70,7 @@ AAuth discovery is separate from these routes. It is off unless
 | GET, POST | `/oauth/authorize` | Authorization endpoint |
 | GET | `/oauth/oob` | Combined-code helper |
 | POST | `/oauth/token` | Token endpoint |
+| POST | `/oauth/password-code` | Confidential password to an authorization code |
 | POST | `/oauth/revoke` | Revoke a token (RFC 7009) |
 | POST | `/oauth/introspect` | Introspect a token (RFC 7662) |
 | POST | `/oauth/register` | Dynamic client registration |
@@ -133,6 +134,40 @@ server is poll mode. A token exchange has to present an access token
 this client already holds. The new scope stays inside that token's
 scope.
 
+`POST /oauth/password-code` is not the password grant. A confidential
+client authenticates with HTTP Basic and sends JSON `username`,
+`password`, `client_id`, `redirect_uri`, `code_challenge`,
+`code_challenge_method` (`S256` only), and `scope`. `username` is the
+same identifier as the login form. `client_id` must match the
+authenticated client, and `redirect_uri` must already be registered.
+Public clients are rejected. The client must require DPoP-bound access
+tokens (`dpop_bound_access_tokens`). The response is `{"code":"..."}`
+with no access or refresh token. The code uses
+`security.authorization_code_lifetime`, is single-use, and is bound to
+that client, redirect, and S256 challenge. Redeem it at `/oauth/token`
+with the verifier and a DPoP proof.
+
+Password checks, migration accounts, disabled accounts, and failed-login
+recording follow the browser login. Five failures in 15 minutes still
+raise the bruteforce event. `security.mfa.required`, or an authenticator
+already enrolled on the account, returns 403 `mfa_required` and no code.
+This route does not accept a TOTP code and does not grant `step_up`. A
+client that still needs consent returns 403 `interaction_required`.
+Passwords disabled returns the same error. `migration_required` means
+the account has to set a password in the browser.
+
+Refresh still rotates the refresh token and revokes the family when a
+used refresh token is presented again. The DPoP key stays put unless
+one request proves both keys. `DPoP` is signed by the current key and
+includes `dpop_jkt`, the RFC 7638 thumbprint of the new public key
+(`crv`, `kty`, `x`, and `y` only). `DPoP-Bind` is signed by the new key
+and includes `prev_jkt`, the thumbprint of the current key. Both proofs
+are `typ` `dpop+jwt` for `POST` and `htu` of the token endpoint. The
+public issuer plus `/oauth/token` is accepted when it differs from the
+internal host. The new access and refresh tokens are bound to the new
+key. A refresh token sent with only a new key is rejected and is not
+revoked. An unbound refresh token cannot pick up a key on refresh.
+
 With `xaa.enabled` on, token exchange accepts
 `requested_token_type` `urn:ietf:params:oauth:token-type:id-jag`.
 `subject_token` is an ID token from this server and `audience` is the
@@ -184,6 +219,12 @@ Authorize `response_type`:
 | `code id_token token` | All three |
 | `id_token token` | ID token and access token |
 | `none` | No token, `state` only |
+
+`response_mode=fragment` on a code-only success puts `code`, `state`,
+and `iss` in the fragment. An omitted mode and `response_mode=query`
+keep the code in the query string and add `#_`. `form_post` is
+unchanged. Implicit and hybrid responses stay in the fragment when
+`response_mode` is omitted. Error redirects already honor `fragment`.
 
 ID tokens and UserInfo are signed. They are encrypted as a nested JWE
 only when the client sets the encryption algorithms and publishes an
