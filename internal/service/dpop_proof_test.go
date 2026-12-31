@@ -8,6 +8,49 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+func TestDPoPRotationClaimsRoundTrip(t *testing.T) {
+	svc := NewDPoPService()
+	current, err := svc.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := svc.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentJKT, err := svc.GetPublicKeyThumbprint(&current.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextJKT, err := svc.GetPublicKeyThumbprint(&next.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri := "https://issuer.example/oauth/token"
+	proof, err := svc.CreateDPoPProofWithClaims(current, http.MethodPost, uri, "", nextJKT, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.ValidateDPoPProof(t.Context(), proof, http.MethodPost, uri, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.JKT != currentJKT || got.DPoPJKT != nextJKT || got.PrevJKT != "" {
+		t.Fatalf("current proof %+v", got)
+	}
+	bind, err := svc.CreateDPoPProofWithClaims(next, http.MethodPost, uri, "", "", currentJKT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = svc.ValidateDPoPProof(t.Context(), bind, http.MethodPost, uri, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.JKT != nextJKT || got.PrevJKT != currentJKT || got.DPoPJKT != "" {
+		t.Fatalf("bind proof %+v", got)
+	}
+}
+
 func TestDPoPRejectsAMissingTypeAndAStaleProof(t *testing.T) {
 	svc := NewDPoPService()
 	svc.SetMaxAge(time.Minute)

@@ -249,6 +249,7 @@ func TestOIDCDiscovery(t *testing.T) {
 		"issuer",
 		"authorization_endpoint",
 		"token_endpoint",
+		"password_code_endpoint",
 		"userinfo_endpoint",
 		"jwks_uri",
 		"registration_endpoint",
@@ -258,6 +259,9 @@ func TestOIDCDiscovery(t *testing.T) {
 		if discovery[field] == nil {
 			t.Errorf("Missing required field: %s", field)
 		}
+	}
+	if discovery["password_code_endpoint"] != discovery["issuer"].(string)+"/oauth/password-code" {
+		t.Errorf("password_code_endpoint = %v", discovery["password_code_endpoint"])
 	}
 }
 

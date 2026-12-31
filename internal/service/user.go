@@ -277,6 +277,24 @@ func (s *UserService) AuthenticateWithMFA(username, password, totpCode string) (
 	return user, true, nil
 }
 
+// PasswordCodeNeedsMFA reports whether a password-only code would skip MFA.
+// The browser login stops when security.mfa.required is set, including when
+// the account still has to enroll. An authenticator that is already enrolled
+// also blocks the code, so this route cannot bypass it.
+func (s *UserService) PasswordCodeNeedsMFA(userID string) (bool, error) {
+	defer telemetry.Step("service.UserService.PasswordCodeNeedsMFA")()
+	if s == nil || userID == "" {
+		return false, nil
+	}
+	if s.cfg != nil && s.cfg.MFA.Required {
+		return true, nil
+	}
+	if s.totpSvc == nil {
+		return false, nil
+	}
+	return s.totpSvc.IsMFAEnabled(userID)
+}
+
 func (s *UserService) SetAttributes(id string, attrs map[string]string) error {
 	defer telemetry.Step("service.UserService.SetAttributes")()
 	if err := CheckMetadata(attrs); err != nil {

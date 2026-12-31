@@ -94,7 +94,7 @@ func (r *Router) setupMiddleware() {
 	r.mux.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   []string{"*"},
 		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "DPoP"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "DPoP", "DPoP-Bind"},
 		ExposedHeaders:   []string{"Link"},
 		AllowCredentials: true,
 		MaxAge:           300,
@@ -140,6 +140,7 @@ func (r *Router) setupRoutes() {
 		r2.Get("/authorize", r.oauthHandler.HandleAuthorize)
 		r2.Post("/authorize", r.oauthHandler.HandleAuthorize)
 		r2.Post("/token", r.oauthHandler.HandleToken)
+		r2.Post("/password-code", r.oauthHandler.HandlePasswordCode)
 		r2.Post("/revoke", r.oauthHandler.HandleRevoke)
 		r2.Post("/introspect", r.oauthHandler.HandleIntrospect)
 		r2.Post("/register", r.oauthHandler.HandleRegister)

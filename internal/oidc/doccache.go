@@ -158,6 +158,7 @@ func (h *Handler) discoveryDocument() map[string]any {
 		"issuer":                                           issuer,
 		"authorization_endpoint":                           issuer + "/oauth/authorize",
 		"token_endpoint":                                   issuer + "/oauth/token",
+		"password_code_endpoint":                           issuer + "/oauth/password-code",
 		"userinfo_endpoint":                                issuer + "/oidc/userinfo",
 		"jwks_uri":                                         issuer + "/oidc/jwks",
 		"revocation_endpoint":                              issuer + "/oauth/revoke",

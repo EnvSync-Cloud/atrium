@@ -169,6 +169,8 @@ func spanName(path string) string {
 		return "oauth.authorize"
 	case "/oauth/token":
 		return "oauth.token"
+	case "/oauth/password-code":
+		return "oauth.password_code"
 	case "/oauth/introspect":
 		return "oauth.introspect"
 	case "/oauth/revoke":
