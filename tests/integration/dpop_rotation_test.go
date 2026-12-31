@@ -72,7 +72,7 @@ func TestDPoPRefreshRotatesOnlyWithBothProofs(t *testing.T) {
 	same := refreshWith(t, ts.URL, client.ID, client.Secret, refresh, dpop, current, nil, "", "")
 	refresh, _ = same.body["refresh_token"].(string)
 	access, _ = same.body["access_token"].(string)
-	if same.status != http.StatusOK || refresh == "" || same.body["token_type"] != "DPoP" {
+	if same.status != http.StatusOK || refresh == "" || access == "" || same.body["token_type"] != "DPoP" {
 		t.Fatalf("same key refresh %d %s", same.status, same.raw)
 	}
 

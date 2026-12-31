@@ -889,16 +889,18 @@ paths:
       summary: Confidential password to an authorization code
       description: |
         Mints one short-lived, single-use authorization code for an authenticated confidential
-        client. This is not the password grant. The JSON body is `username`, `password`,
+        client. This is not the password grant. The client must require DPoP-bound access tokens
+        (`dpop_bound_access_tokens`). The JSON body is `username`, `password`,
         `client_id`, `redirect_uri`, `code_challenge`, `code_challenge_method` (`S256` only),
         and `scope`. Authenticate the client with HTTP Basic. `client_id` must match that
-        client, and `redirect_uri` must be registered. Public clients are rejected.
+        client, and `redirect_uri` must be registered. Public clients, and confidential clients
+        that do not require DPoP, are rejected.
 
         The password check, lockout recording, migration accounts, and MFA rules follow browser
         login. `security.mfa.required`, or an authenticator already enrolled, returns
         `mfa_required` and no code. The route does not accept a TOTP code and does not grant
         `step_up`. Success is `{"code":"..."}` only. Redeem the code at `/oauth/token` with
-        PKCE and DPoP. Passwords and the code are not written to logs.
+        PKCE and a DPoP proof. Passwords and the code are not written to logs.
       operationId: passwordCode
       security:
         - basicAuth: []
@@ -950,7 +952,7 @@ paths:
                   code:
                     type: string
         "400":
-          description: invalid_request, invalid_grant, invalid_scope, or unauthorized_client
+          description: invalid_request, invalid_grant, invalid_scope, or unauthorized_client (including a client that does not require DPoP-bound access tokens)
         "401":
           description: invalid_client, including a public client or a mismatched client_id
         "403":

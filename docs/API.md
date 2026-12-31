@@ -140,11 +140,12 @@ client authenticates with HTTP Basic and sends JSON `username`,
 `code_challenge_method` (`S256` only), and `scope`. `username` is the
 same identifier as the login form. `client_id` must match the
 authenticated client, and `redirect_uri` must already be registered.
-Public clients are rejected. The response is `{"code":"..."}` with no
-access or refresh token. The code uses
+Public clients are rejected. The client must require DPoP-bound access
+tokens (`dpop_bound_access_tokens`). The response is `{"code":"..."}`
+with no access or refresh token. The code uses
 `security.authorization_code_lifetime`, is single-use, and is bound to
 that client, redirect, and S256 challenge. Redeem it at `/oauth/token`
-with the verifier and, when the client requires it, DPoP.
+with the verifier and a DPoP proof.
 
 Password checks, migration accounts, disabled accounts, and failed-login
 recording follow the browser login. Five failures in 15 minutes still

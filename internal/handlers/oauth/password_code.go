@@ -28,9 +28,10 @@ type passwordCodeRequest struct {
 	Scope               string `json:"scope"`
 }
 
-// HandlePasswordCode mints one authorization code for a confidential client.
+// HandlePasswordCode mints one authorization code for a confidential client
+// that requires DPoP-bound access tokens.
 // The response is {"code":"..."} and never includes an access or refresh token.
-// Callers redeem the code at /oauth/token with the PKCE verifier and DPoP.
+// Callers redeem the code at /oauth/token with the PKCE verifier and a DPoP proof.
 func (h *Handler) HandlePasswordCode(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("oauth.Handler.HandlePasswordCode")()
 	w.Header().Set("Cache-Control", "no-store")
@@ -158,6 +159,10 @@ func (h *Handler) HandlePasswordCode(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.hasConsented(user.ID, client.ID, strings.Join(scopes, " ")) {
 		writeTokenError(w, http.StatusForbidden, "interaction_required", "User consent is required. Complete sign-in in the browser.")
+		return
+	}
+	if !client.DPoPBoundAccessTokens {
+		writeTokenError(w, http.StatusBadRequest, "unauthorized_client", "Client must require DPoP-bound access tokens")
 		return
 	}
 	scopes = h.rememberScopeConsent(user.ID, client.ID, scopes)

@@ -50,6 +50,15 @@ func TestPasswordCodeMintsAPKCEBoundCode(t *testing.T) {
 		"scopes":["openid"],
 		"skip_consent":false
 	}`)
+	bearer := registerClient(t, ts.URL, `{
+		"name":"Bearer",
+		"redirect_uris":["https://app.example/cb"],
+		"grant_types":["authorization_code"],
+		"scopes":["openid"],
+		"token_endpoint_auth_method":"client_secret_basic",
+		"dpop_bound_access_tokens":false,
+		"skip_consent":true
+	}`)
 
 	verifier, challenge := s256Pair(t)
 	okBody := passwordCodeBody(client.ID, "ada", "correct horse", "https://app.example/cb", challenge, "openid email profile")
@@ -104,6 +113,10 @@ func TestPasswordCodeMintsAPKCEBoundCode(t *testing.T) {
 	if needsConsent.status != http.StatusForbidden || needsConsent.body["error"] != "interaction_required" {
 		t.Fatalf("consent %d %s", needsConsent.status, needsConsent.raw)
 	}
+	noDPoP := postPasswordCode(t, ts.URL, bearer.ID, bearer.Secret, passwordCodeBody(bearer.ID, "ada", "correct horse", "https://app.example/cb", challenge, "openid"))
+	if noDPoP.status != http.StatusBadRequest || noDPoP.body["error"] != "unauthorized_client" || noDPoP.body["code"] != nil {
+		t.Fatalf("dpop %d %s", noDPoP.status, noDPoP.raw)
+	}
 
 	form := url.Values{}
 	form.Set("grant_type", "password")
@@ -144,7 +157,9 @@ func TestPasswordCodeMintsAPKCEBoundCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	redeemed := redeemCode(t, ts.URL, client.ID, client.Secret, code, "https://app.example/cb", verifier, proof)
-	if redeemed.status != http.StatusOK || redeemed.body["token_type"] != "DPoP" || redeemed.body["access_token"] == "" || redeemed.body["refresh_token"] == "" {
+	accessToken, accessOK := redeemed.body["access_token"].(string)
+	refreshToken, refreshOK := redeemed.body["refresh_token"].(string)
+	if redeemed.status != http.StatusOK || redeemed.body["token_type"] != "DPoP" || !accessOK || accessToken == "" || !refreshOK || refreshToken == "" {
 		t.Fatalf("redeem %d %s", redeemed.status, redeemed.raw)
 	}
 	againProof, err := dpop.CreateDPoPProof(key, http.MethodPost, ts.URL+"/oauth/token", "")
