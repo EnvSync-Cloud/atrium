@@ -137,7 +137,10 @@ func (r *UserRepository) GetByUsername(username string) (*models.User, error) {
 
 func (r *UserRepository) GetByEmail(email string) (*models.User, error) {
 	defer telemetry.Step("repository.UserRepository.GetByEmail")()
-	return scanUser(r.db.QueryRow(`SELECT `+userColumns+` FROM users WHERE lower(email) = lower(?)`, email).Scan)
+	// Case-insensitive and trimmed so " Ada@Example.com " matches the stored
+	// mailbox. Writes already run normalizeEmail; this covers provider claims
+	// and any legacy row with surrounding whitespace.
+	return scanUser(r.db.QueryRow(`SELECT `+userColumns+` FROM users WHERE lower(trim(email)) = lower(trim(?))`, email).Scan)
 }
 
 func (r *UserRepository) List() ([]*models.User, error) {
