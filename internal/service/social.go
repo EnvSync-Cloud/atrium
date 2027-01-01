@@ -54,6 +54,16 @@ const EnvsyncReturnParam = "envsync_return_to"
 // SocialTicketTTL is how long a social ticket remains valid at rest.
 const SocialTicketTTL = 2 * time.Minute
 
+// SocialMFAReturnTTL is how long a headless return waits for local MFA.
+const SocialMFAReturnTTL = 10 * time.Minute
+
+// SocialMFAHandoff is a headless return resumed after local MFA succeeds.
+type SocialMFAHandoff struct {
+	Provider string
+	ReturnTo string
+	Result   SocialResult
+}
+
 // SocialTicketResult is the payload consumer apps receive from the ticket
 // exchange endpoint. It is only ever returned once (single-use).
 type SocialTicketResult struct {
@@ -286,6 +296,73 @@ func (s *SocialService) ExchangeTicket(ticket string) (SocialTicketResult, error
 	}, nil
 }
 
+// HoldMFAReturn stores a successful headless login until local MFA finishes.
+// The ticket is not issued here. returnTo was already allowlisted by the caller.
+func (s *SocialService) HoldMFAReturn(sessionID, provider string, result SocialResult, returnTo string) error {
+	defer telemetry.Step("service.SocialService.HoldMFAReturn")()
+	if s == nil || s.repo == nil || sessionID == "" || provider == "" || returnTo == "" || result.User == nil {
+		return fmt.Errorf("social mfa return is incomplete")
+	}
+	params := map[string]string{}
+	for k, v := range result.Params {
+		params[k] = v
+	}
+	params[EnvsyncReturnParam] = returnTo
+	return s.repo.SaveMFAPending(repository.SocialMFAPending{
+		SessionID:     sessionID,
+		Provider:      provider,
+		UserID:        result.User.ID,
+		ReturnTo:      returnTo,
+		Params:        params,
+		Subject:       result.Profile.Subject,
+		Email:         result.Profile.Email,
+		EmailVerified: result.Profile.EmailVerified,
+		GivenName:     result.Profile.GivenName,
+		FamilyName:    result.Profile.FamilyName,
+		ExpiresAt:     time.Now().Add(SocialMFAReturnTTL),
+	})
+}
+
+// TakeMFAReturn consumes the held headless return for this session. A missing
+// or expired hold returns sql.ErrNoRows. A disabled account returns
+// ErrSocialAccountDisabled and still carries Provider and ReturnTo.
+func (s *SocialService) TakeMFAReturn(sessionID string) (SocialMFAHandoff, error) {
+	defer telemetry.Step("service.SocialService.TakeMFAReturn")()
+	if s == nil || s.repo == nil || sessionID == "" {
+		return SocialMFAHandoff{}, sql.ErrNoRows
+	}
+	row, err := s.repo.TakeMFAPending(sessionID)
+	if err != nil {
+		return SocialMFAHandoff{}, err
+	}
+	handoff := SocialMFAHandoff{
+		Provider: row.Provider,
+		ReturnTo: row.ReturnTo,
+		Result: SocialResult{
+			Params: row.Params,
+			Profile: social.Profile{
+				Subject:       row.Subject,
+				Email:         row.Email,
+				EmailVerified: row.EmailVerified,
+				GivenName:     row.GivenName,
+				FamilyName:    row.FamilyName,
+			},
+		},
+	}
+	if s.users == nil {
+		return handoff, fmt.Errorf("social mfa return has no user directory")
+	}
+	user, err := s.users.GetUser(row.UserID)
+	if err != nil {
+		return handoff, err
+	}
+	if user.Disabled {
+		return handoff, ErrSocialAccountDisabled
+	}
+	handoff.Result.User = user
+	return handoff, nil
+}
+
 func (s *SocialService) findOrCreate(provider string, profile social.Profile) (*models.User, error) {
 	defer telemetry.Step("service.SocialService.findOrCreate")()
 	userID, err := s.repo.FindIdentity(provider, profile.Subject)
@@ -302,18 +379,28 @@ func (s *SocialService) findOrCreate(provider string, profile social.Profile) (*
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	// A directory user cannot be created without a verified email: the consumer
-	// app would have nothing to link against on OTP, and silent registration on
-	// an unverified address is an account-takeover vector.
-	if profile.Email == "" || !profile.EmailVerified {
+	// Verified-email gate for both new accounts and linking. An unverified
+	// address is not proof the caller owns an existing password account, so it
+	// must not attach to one and must not mint a directory user either.
+	email := normalizeEmail(profile.Email)
+	if email == "" || !profile.EmailVerified {
 		return nil, ErrSocialEmailMissing
 	}
-	existing, err := s.userRepo.GetByEmail(profile.Email)
-	if err == nil && existing != nil {
+	existing, err := s.userRepo.GetByEmail(email)
+	if errors.Is(err, repository.ErrAmbiguousEmail) {
+		// Two stored rows trim to this mailbox. Do not pick one.
 		return nil, ErrSocialEmailInUse
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
+	}
+	if existing != nil {
+		// Signing into an account that already owns this mailbox is not
+		// registration. `disable_social_registration` still blocks the create
+		// path below. A verified local mailbox joins the existing user and
+		// keeps that user's password. An unverified local mailbox does not:
+		// the provider proved the address, not the password already on the row.
+		return s.linkVerifiedEmail(provider, profile, existing, email)
 	}
 	// Split the two flags: `disable_registration` closes password sign-up, but
 	// social sign-up is gated separately by `disable_social_registration`. This
@@ -334,7 +421,7 @@ func (s *SocialService) findOrCreate(provider string, profile social.Profile) (*
 	user, err := s.users.InsertUser(NewUser{
 		Username:      username,
 		Password:      secret,
-		Email:         profile.Email,
+		Email:         email,
 		GivenName:     profile.GivenName,
 		FamilyName:    profile.FamilyName,
 		EmailVerified: profile.EmailVerified,
@@ -342,13 +429,52 @@ func (s *SocialService) findOrCreate(provider string, profile social.Profile) (*
 	if err != nil {
 		return nil, err
 	}
-	if err := s.repo.InsertIdentity(provider, profile.Subject, user.ID, profile.Email, time.Now()); err != nil {
+	if err := s.repo.InsertIdentity(provider, profile.Subject, user.ID, email, time.Now()); err != nil {
 		return nil, err
 	}
 	if s.account != nil {
 		s.account.EmitRegistered(user, "social", provider)
 	}
 	return user, nil
+}
+
+// linkVerifiedEmail attaches a provider subject to the directory user that
+// already owns this mailbox. The provider must have verified the address, and
+// the local account's email must already be verified. The password hash is
+// left untouched, so that account can keep signing in with a password or with
+// the newly linked provider.
+//
+// An unverified local account is not linked. Registration stores a password
+// before the mailbox is confirmed, so keeping that hash and attaching the
+// provider would let the person who registered the address sign in as the
+// person who proved it at the provider. The caller gets ErrSocialEmailInUse
+// and the stored password stays where it is.
+//
+// A mismatch between the looked-up row and the normalized address fails
+// closed with ErrSocialEmailInUse: do not link, and do not create a second
+// user. A disabled account is not linked.
+func (s *SocialService) linkVerifiedEmail(provider string, profile social.Profile, existing *models.User, email string) (*models.User, error) {
+	defer telemetry.Step("service.SocialService.linkVerifiedEmail")()
+	if existing == nil || email == "" || !profile.EmailVerified || normalizeEmail(existing.Email) != email {
+		return nil, ErrSocialEmailInUse
+	}
+	if existing.Disabled {
+		return nil, ErrSocialAccountDisabled
+	}
+	if !existing.EmailVerified {
+		return nil, ErrSocialEmailInUse
+	}
+	if err := s.repo.InsertIdentity(provider, profile.Subject, existing.ID, email, time.Now()); err != nil {
+		// A concurrent callback may have inserted this subject after our
+		// FindIdentity miss. If that row is this same user, the login is the
+		// one we wanted. A row for someone else must not be treated as success.
+		linkedID, findErr := s.repo.FindIdentity(provider, profile.Subject)
+		if findErr == nil && linkedID == existing.ID {
+			return existing, nil
+		}
+		return nil, err
+	}
+	return existing, nil
 }
 
 func (s *SocialService) uniqueUsername(hint, email, provider, subject string) (string, error) {

@@ -359,6 +359,21 @@ func (db *DB) Migrate() error {
 			used INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_social_tickets_expires ON social_tickets(expires_at)`,
+		// Headless social return waits here while the browser finishes local MFA.
+		// The row is deleted when the handoff ticket is issued.
+		`CREATE TABLE IF NOT EXISTS social_mfa_pending (
+			session_id TEXT PRIMARY KEY,
+			provider TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			return_to TEXT NOT NULL,
+			params_json TEXT NOT NULL,
+			subject TEXT,
+			email TEXT,
+			email_verified INTEGER NOT NULL DEFAULT 0,
+			given_name TEXT,
+			family_name TEXT,
+			expires_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS audit_logs (
 			id TEXT PRIMARY KEY,
 			actor_type TEXT NOT NULL,

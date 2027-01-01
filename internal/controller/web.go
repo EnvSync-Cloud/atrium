@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"database/sql"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -281,7 +282,7 @@ func (c *WebController) buildAuthorizeURL(params map[string]string) string {
 	defer telemetry.Step("controller.WebController.buildAuthorizeURL")()
 	parts := []string{}
 	for k, v := range params {
-		if v != "" && k != "next" {
+		if v != "" && k != "next" && k != service.EnvsyncReturnParam {
 			parts = append(parts, k+"="+url.QueryEscape(v))
 		}
 	}
@@ -292,23 +293,24 @@ func (c *WebController) buildAuthorizeURL(params map[string]string) string {
 func extractOAuthParams(r *http.Request) map[string]string {
 	defer telemetry.Step("controller.extractOAuthParams")()
 	return map[string]string{
-		"client_id":             r.URL.Query().Get("client_id"),
-		"redirect_uri":          r.URL.Query().Get("redirect_uri"),
-		"response_type":         r.URL.Query().Get("response_type"),
-		"scope":                 r.URL.Query().Get("scope"),
-		"state":                 r.URL.Query().Get("state"),
-		"nonce":                 r.URL.Query().Get("nonce"),
-		"code_challenge":        r.URL.Query().Get("code_challenge"),
-		"code_challenge_method": r.URL.Query().Get("code_challenge_method"),
-		"request_uri":           r.URL.Query().Get("request_uri"),
-		"prompt":                r.URL.Query().Get("prompt"),
-		"login_hint":            r.URL.Query().Get("login_hint"),
-		"resource":              r.URL.Query().Get("resource"),
-		"response_mode":         r.URL.Query().Get("response_mode"),
-		"request":               r.URL.Query().Get("request"),
-		"organization":          r.URL.Query().Get("organization"),
-		"requested_actor":       r.URL.Query().Get("requested_actor"),
-		"next":                  r.URL.Query().Get("next"),
+		"client_id":                r.URL.Query().Get("client_id"),
+		"redirect_uri":             r.URL.Query().Get("redirect_uri"),
+		"response_type":            r.URL.Query().Get("response_type"),
+		"scope":                    r.URL.Query().Get("scope"),
+		"state":                    r.URL.Query().Get("state"),
+		"nonce":                    r.URL.Query().Get("nonce"),
+		"code_challenge":           r.URL.Query().Get("code_challenge"),
+		"code_challenge_method":    r.URL.Query().Get("code_challenge_method"),
+		"request_uri":              r.URL.Query().Get("request_uri"),
+		"prompt":                   r.URL.Query().Get("prompt"),
+		"login_hint":               r.URL.Query().Get("login_hint"),
+		"resource":                 r.URL.Query().Get("resource"),
+		"response_mode":            r.URL.Query().Get("response_mode"),
+		"request":                  r.URL.Query().Get("request"),
+		"organization":             r.URL.Query().Get("organization"),
+		"requested_actor":          r.URL.Query().Get("requested_actor"),
+		"next":                     r.URL.Query().Get("next"),
+		service.EnvsyncReturnParam: r.URL.Query().Get(service.EnvsyncReturnParam),
 	}
 }
 
@@ -316,23 +318,24 @@ func extractOAuthParams(r *http.Request) map[string]string {
 func extractOAuthParamsFromForm(r *http.Request) map[string]string {
 	defer telemetry.Step("controller.extractOAuthParamsFromForm")()
 	return map[string]string{
-		"client_id":             r.FormValue("client_id"),
-		"redirect_uri":          r.FormValue("redirect_uri"),
-		"response_type":         r.FormValue("response_type"),
-		"scope":                 r.FormValue("scope"),
-		"state":                 r.FormValue("state"),
-		"nonce":                 r.FormValue("nonce"),
-		"code_challenge":        r.FormValue("code_challenge"),
-		"code_challenge_method": r.FormValue("code_challenge_method"),
-		"request_uri":           r.FormValue("request_uri"),
-		"prompt":                r.FormValue("prompt"),
-		"login_hint":            r.FormValue("login_hint"),
-		"resource":              r.FormValue("resource"),
-		"response_mode":         r.FormValue("response_mode"),
-		"request":               r.FormValue("request"),
-		"organization":          r.FormValue("organization"),
-		"requested_actor":       r.FormValue("requested_actor"),
-		"next":                  r.FormValue("next"),
+		"client_id":                r.FormValue("client_id"),
+		"redirect_uri":             r.FormValue("redirect_uri"),
+		"response_type":            r.FormValue("response_type"),
+		"scope":                    r.FormValue("scope"),
+		"state":                    r.FormValue("state"),
+		"nonce":                    r.FormValue("nonce"),
+		"code_challenge":           r.FormValue("code_challenge"),
+		"code_challenge_method":    r.FormValue("code_challenge_method"),
+		"request_uri":              r.FormValue("request_uri"),
+		"prompt":                   r.FormValue("prompt"),
+		"login_hint":               r.FormValue("login_hint"),
+		"resource":                 r.FormValue("resource"),
+		"response_mode":            r.FormValue("response_mode"),
+		"request":                  r.FormValue("request"),
+		"organization":             r.FormValue("organization"),
+		"requested_actor":          r.FormValue("requested_actor"),
+		"next":                     r.FormValue("next"),
+		service.EnvsyncReturnParam: r.FormValue(service.EnvsyncReturnParam),
 	}
 }
 
@@ -357,6 +360,7 @@ func oauthTemplateData(params map[string]string, extra map[string]interface{}) m
 		"Organization":        params["organization"],
 		"RequestedActor":      params["requested_actor"],
 		"Next":                params["next"],
+		"EnvsyncReturnTo":     params[service.EnvsyncReturnParam],
 	}
 	for k, v := range extra {
 		data[k] = v
@@ -1040,20 +1044,112 @@ func (c *WebController) HandleSocialCallback(w http.ResponseWriter, r *http.Requ
 // 302s to the consumer app. `errorCode` is empty on success and set for
 // benign outcomes the app must still handle headlessly.
 //
-// On success (errorCode == "" and a resolved user) we also establish an
-// Atrium session before the redirect: the consumer app will typically call
-// `/oauth/authorize` next, and without a session that hop would land on the
-// login page even though the subject just authenticated via the IdP. The
-// cookie is set on the Atrium origin as part of this same response; the
-// browser carries it on the follow-up authorize request.
+// A successful handoff for an account that still needs local MFA does not
+// issue the ticket and does not mark the session MFA-verified. The browser
+// finishes MFA first; the held return keeps envsync_return_to and the other
+// start parameters until that check succeeds.
+//
+// On success (errorCode == "" and a resolved user, MFA already satisfied) we
+// also establish an Atrium session before the redirect: the consumer app will
+// typically call `/oauth/authorize` next, and without a session that hop would
+// land on the login page even though the subject just authenticated via the
+// IdP. The cookie is set on the Atrium origin as part of this same response;
+// the browser carries it on the follow-up authorize request.
 func (c *WebController) socialReturn(w http.ResponseWriter, r *http.Request, returnTo, provider string, result service.SocialResult, errorCode string) {
 	defer telemetry.Step("controller.WebController.socialReturn")()
+	if errorCode == "" && result.User != nil {
+		needed, err := c.socialMFARequired(result.User)
+		if err != nil {
+			c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+			return
+		}
+		if needed {
+			c.challengeSocialMFA(w, r, returnTo, provider, result)
+			return
+		}
+	}
+	c.completeSocialReturn(w, r, returnTo, provider, result, errorCode, false)
+}
+
+// socialMFARequired reports whether this account must finish local MFA before
+// a headless social ticket is issued. The deployment flag covers accounts that
+// still have to enroll. An authenticator that is already enrolled also blocks
+// the ticket, including when the flag is off.
+func (c *WebController) socialMFARequired(user *models.User) (bool, error) {
+	defer telemetry.Step("controller.WebController.socialMFARequired")()
+	if c == nil || user == nil {
+		return false, nil
+	}
+	policy := c.cfg != nil && c.cfg.Security.MFA.Required
+	if c.totpSvc == nil {
+		if policy {
+			return false, fmt.Errorf("mfa unavailable")
+		}
+		return false, nil
+	}
+	enabled, err := c.totpSvc.IsMFAEnabled(user.ID)
+	if err != nil {
+		return false, err
+	}
+	return policy || enabled, nil
+}
+
+// challengeSocialMFA opens an unverified session and holds the headless return
+// until the TOTP check (or enrollment, when MFA is required and not set up)
+// succeeds. It does not issue a ticket.
+func (c *WebController) challengeSocialMFA(w http.ResponseWriter, r *http.Request, returnTo, provider string, result service.SocialResult) {
+	defer telemetry.Step("controller.WebController.challengeSocialMFA")()
+	if c == nil || c.oauthHandler == nil || c.social == nil || c.totpSvc == nil || result.User == nil {
+		c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+		return
+	}
+	sessionID, err := c.oauthHandler.StartBrowserSession(w, r, result.User.ID, result.User.Username, false)
+	if err != nil || sessionID == "" {
+		c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+		return
+	}
+	if err := c.social.HoldMFAReturn(sessionID, provider, result, returnTo); err != nil {
+		c.oauthHandler.RevokeSessionID(sessionID)
+		c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+		return
+	}
+	params := socialReturnParams(result.Params, returnTo)
+	enabled, err := c.totpSvc.IsMFAEnabled(result.User.ID)
+	if err != nil {
+		c.oauthHandler.RevokeSessionID(sessionID)
+		c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+		return
+	}
+	if !enabled {
+		http.Redirect(w, r, "/mfa/enroll?"+paramsQuery(params), http.StatusFound)
+		return
+	}
+	c.renderPage(w, r, "mfa.html", "Two-Factor Authentication", "Two-Factor Authentication", params, map[string]any{
+		"Error": "",
+	})
+}
+
+func socialReturnParams(params map[string]string, returnTo string) map[string]string {
+	out := map[string]string{}
+	for k, v := range params {
+		out[k] = v
+	}
+	if returnTo != "" {
+		out[service.EnvsyncReturnParam] = returnTo
+	}
+	return out
+}
+
+// completeSocialReturn issues the ticket and, on success, a session that is
+// already MFA-verified. Callers that still owe MFA use challengeSocialMFA.
+func (c *WebController) completeSocialReturn(w http.ResponseWriter, r *http.Request, returnTo, provider string, result service.SocialResult, errorCode string, mfa bool) {
+	defer telemetry.Step("controller.WebController.completeSocialReturn")()
 	if errorCode == "" && result.User != nil && c.oauthHandler != nil {
 		// A session failure here must not block the handoff — the consumer
 		// app can still start a fresh sign-in from the returned profile.
 		_ = c.oauthHandler.SetSessionRequest(w, r, result.User.ID, result.User.Username, true)
 		if c.account != nil {
-			c.account.Record(result.User, r, true, false)
+			c.account.Record(result.User, r, true, mfa)
 		}
 	}
 	ticket, err := c.social.IssueTicket(provider, result, errorCode, returnTo)
@@ -1062,6 +1158,42 @@ func (c *WebController) socialReturn(w http.ResponseWriter, r *http.Request, ret
 		return
 	}
 	http.Redirect(w, r, appendTicket(returnTo, ticket), http.StatusFound)
+}
+
+// finishSocialHandoff issues the held headless ticket after MFA has succeeded.
+// It reports whether this session was waiting on that handoff.
+func (c *WebController) finishSocialHandoff(w http.ResponseWriter, r *http.Request, session *oauth.Session) bool {
+	defer telemetry.Step("controller.WebController.finishSocialHandoff")()
+	if c == nil || c.social == nil || session == nil || session.ID == "" {
+		return false
+	}
+	handoff, err := c.social.TakeMFAReturn(session.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		returnTo := handoff.ReturnTo
+		provider := handoff.Provider
+		if errors.Is(err, service.ErrSocialAccountDisabled) && returnTo != "" {
+			if c.oauthHandler != nil {
+				c.oauthHandler.RevokeSessionID(session.ID)
+			}
+			c.socialReturnError(w, r, returnTo, "", provider, "account_disabled")
+			return true
+		}
+		if returnTo != "" && c.social.ReturnToAllowed(returnTo) {
+			c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+			return true
+		}
+		http.Error(w, "could not issue ticket", http.StatusInternalServerError)
+		return true
+	}
+	if !c.social.ReturnToAllowed(handoff.ReturnTo) {
+		http.Error(w, "return_to is not allowed", http.StatusBadRequest)
+		return true
+	}
+	c.completeSocialReturn(w, r, handoff.ReturnTo, handoff.Provider, handoff.Result, "", true)
+	return true
 }
 
 // socialReturnError bails out to the consumer app without a user payload.
@@ -1172,6 +1304,9 @@ func (c *WebController) HandleMFA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	c.oauthHandler.MarkSessionMFA(w, r)
+	if c.finishSocialHandoff(w, r, session) {
+		return
+	}
 	if user, lookupErr := c.userSvc.GetUser(session.UserID); lookupErr == nil && c.account != nil {
 		c.account.Record(user, r, true, true)
 	}
@@ -1245,6 +1380,9 @@ func (c *WebController) HandleMFAEnrollVerify(w http.ResponseWriter, r *http.Req
 	}
 
 	c.oauthHandler.MarkSessionMFA(w, r)
+	if c.finishSocialHandoff(w, r, session) {
+		return
+	}
 	c.redirectAfterLogin(w, r, params)
 }
 

@@ -261,8 +261,21 @@ func (h *Handler) SetSessionWithMFA(w http.ResponseWriter, userID, username stri
 
 func (h *Handler) SetSessionRequest(w http.ResponseWriter, r *http.Request, userID, username string, mfaVerified bool) error {
 	defer telemetry.Step("oauth.Handler.SetSessionRequest")()
-	if h.sessions == nil {
-		return nil
+	_, err := h.startBrowserSession(w, r, userID, username, mfaVerified)
+	return err
+}
+
+// StartBrowserSession opens a browser session, sets the cookie, and returns the
+// session id. An empty id means session storage is not configured.
+func (h *Handler) StartBrowserSession(w http.ResponseWriter, r *http.Request, userID, username string, mfaVerified bool) (string, error) {
+	defer telemetry.Step("oauth.Handler.StartBrowserSession")()
+	return h.startBrowserSession(w, r, userID, username, mfaVerified)
+}
+
+func (h *Handler) startBrowserSession(w http.ResponseWriter, r *http.Request, userID, username string, mfaVerified bool) (string, error) {
+	defer telemetry.Step("oauth.Handler.startBrowserSession")()
+	if h == nil || h.sessions == nil {
+		return "", nil
 	}
 	ua, ip := "", ""
 	if r != nil {
@@ -275,10 +288,19 @@ func (h *Handler) SetSessionRequest(w http.ResponseWriter, r *http.Request, user
 	}
 	sess, err := h.sessions.Start(userID, username, ua, ip, mfaVerified)
 	if err != nil {
-		return err
+		return "", err
 	}
 	h.writeSessionCookie(w, sess.ID)
-	return nil
+	return sess.ID, nil
+}
+
+// RevokeSessionID revokes one browser session. The request cookie is left as it is.
+func (h *Handler) RevokeSessionID(id string) {
+	defer telemetry.Step("oauth.Handler.RevokeSessionID")()
+	if h == nil || h.sessions == nil || id == "" {
+		return
+	}
+	_ = h.sessions.Revoke(id)
 }
 
 // SetPasswordResetSession starts a session that cannot authorize or approve a device.
