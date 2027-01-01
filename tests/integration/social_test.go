@@ -17,6 +17,7 @@ import (
 	"github.com/bravo68web/atrium/internal/config"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/pquerna/otp/totp"
 )
 
 func TestSocialLoginCreatesAndRejectsAccounts(t *testing.T) {
@@ -180,6 +181,171 @@ func TestSocialGitHubLinksVerifiedPrimaryEmail(t *testing.T) {
 	if loginResp.StatusCode != http.StatusFound {
 		t.Fatalf("password login %d", loginResp.StatusCode)
 	}
+}
+
+func TestSocialUnverifiedLocalPasswordIsNotLinked(t *testing.T) {
+	idp := startSocialIDP(t)
+	const returnTo = "https://envsync.cloud/auth"
+	srv := setupBound(t, func(cfg *config.Config) {
+		cfg.Social.ReturnAllowlist = []string{returnTo}
+		cfg.Social.Providers = []config.SocialProvider{socialProvider(idp.URL)}
+	})
+	mgmt := managementAccessToken(t, srv.URL)
+	created := createAPIUser(t, srv.URL, mgmt, "ada", "ada@example.com", false)
+	if created["email_verified"] == true {
+		t.Fatalf("user = %#v", created)
+	}
+
+	idp.Email = "Ada@Example.com"
+	idp.Username = "ada-upstream"
+	idp.Subject = "pre-hijack-subject"
+	denied := exchangeSocialTicket(t, srv.URL, finishSocialReturn(t, srv.URL, "local", returnTo))
+	if denied["error_code"] != "email_in_use" || denied["user_id"] != "" {
+		t.Fatalf("ticket = %#v", denied)
+	}
+	idp.Subject = "pre-hijack-subject-2"
+	again := exchangeSocialTicket(t, srv.URL, finishSocialReturn(t, srv.URL, "local", returnTo))
+	if again["error_code"] != "email_in_use" || again["user_id"] != "" {
+		t.Fatalf("second ticket = %#v", again)
+	}
+	users := apiList(t, http.MethodGet, srv.URL+"/api/users", mgmt, nil)
+	if len(users) != 1 {
+		t.Fatalf("users = %#v", users)
+	}
+	browser := browserClient()
+	login := url.Values{}
+	login.Set("username", "ada")
+	login.Set("password", "correct-horse")
+	login.Set("csrf_token", csrfToken(t, browser, srv.URL+"/login"))
+	loginResp, err := browser.PostForm(srv.URL+"/login", login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusFound {
+		t.Fatalf("password login %d", loginResp.StatusCode)
+	}
+}
+
+func TestSocialHeadlessMFABeforeReturnTicket(t *testing.T) {
+	idp := startSocialIDP(t)
+	const returnTo = "https://envsync.cloud/auth"
+	srv := setupBound(t, func(cfg *config.Config) {
+		cfg.Security.MFA.Required = false
+		cfg.Social.ReturnAllowlist = []string{returnTo}
+		cfg.Social.Providers = []config.SocialProvider{socialProvider(idp.URL)}
+	})
+	mgmt := managementAccessToken(t, srv.URL)
+	created := createAPIUser(t, srv.URL, mgmt, "ada", "ada@example.com", true)
+	userID, _ := created["id"].(string)
+	enroll := apiObject(t, http.MethodPost, srv.URL+"/api/users/"+userID+"/mfa/enable", mgmt, map[string]any{})
+	secret, _ := enroll["secret"].(string)
+	if secret == "" {
+		t.Fatalf("enroll = %#v", enroll)
+	}
+	confirm, err := totp.GenerateCode(secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if apiObject(t, http.MethodPost, srv.URL+"/api/users/"+userID+"/mfa/verify", mgmt, map[string]any{"code": confirm})["status"] != "mfa_enabled" {
+		t.Fatal("confirm mfa")
+	}
+
+	idp.Email = "ada@example.com"
+	idp.Username = "ada-upstream"
+	idp.Subject = "mfa-subject"
+	browser, page := socialHeadlessCallback(t, srv.URL, "local", returnTo, "notes-app")
+	if page.StatusCode != http.StatusOK || strings.Contains(page.Location, "ticket=") {
+		t.Fatalf("callback %d location %q body %s", page.StatusCode, page.Location, htmlSnippet(page.Body, "ticket"))
+	}
+	if !strings.Contains(page.Body, `name="client_id" value="notes-app"`) || !strings.Contains(page.Body, `name="envsync_return_to" value="`+returnTo+`"`) {
+		t.Fatalf("MFA form dropped return parameters: %s", htmlSnippet(page.Body, "client_id"))
+	}
+	good, err := totp.GenerateCode(secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{}
+	form.Set("csrf_token", socialCSRF(t, page.Body))
+	form.Set("code", good)
+	form.Set("client_id", "notes-app")
+	form.Set("envsync_return_to", "https://attacker.example/phish")
+	resp, err := browser.PostForm(srv.URL+"/login/mfa", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("mfa %d %s", resp.StatusCode, body)
+	}
+	loc := resp.Header.Get("Location")
+	if !strings.HasPrefix(loc, returnTo) || strings.Contains(loc, "attacker.example") {
+		t.Fatalf("location = %q", loc)
+	}
+	ticketURL, err := url.Parse(loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := exchangeSocialTicket(t, srv.URL, ticketURL.Query().Get("ticket"))
+	if payload["error_code"] != "" || payload["user_id"] != userID || payload["subject"] != "mfa-subject" || payload["email_verified"] != true {
+		t.Fatalf("ticket = %#v", payload)
+	}
+
+	loginBrowser := browserClient()
+	login := url.Values{}
+	login.Set("username", "ada")
+	login.Set("password", "correct-horse")
+	login.Set("csrf_token", csrfToken(t, loginBrowser, srv.URL+"/login"))
+	loginResp, err := loginBrowser.PostForm(srv.URL+"/login", login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusFound {
+		t.Fatalf("password login %d", loginResp.StatusCode)
+	}
+}
+
+func socialCSRF(t *testing.T, body string) string {
+	t.Helper()
+	const needle = `name="csrf_token" value="`
+	i := strings.Index(body, needle)
+	if i < 0 {
+		t.Fatalf("csrf missing: %s", htmlSnippet(body, "form"))
+	}
+	rest := body[i+len(needle):]
+	j := strings.Index(rest, `"`)
+	return rest[:j]
+}
+
+func socialHeadlessCallback(t *testing.T, base, provider, returnTo, clientID string) (*http.Client, socialPage) {
+	t.Helper()
+	browser := browserClient()
+	startURL := base + "/login/social/" + provider + "?client_id=" + url.QueryEscape(clientID) + "&state=oauth-state-1"
+	if returnTo != "" {
+		startURL += "&envsync_return_to=" + url.QueryEscape(returnTo)
+	}
+	start, err := browser.Get(startURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startBody := readBody(t, start)
+	if start.StatusCode != http.StatusFound {
+		t.Fatalf("start %d %s", start.StatusCode, startBody)
+	}
+	upstream, err := browser.Get(start.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = upstream.Body.Close()
+	if upstream.StatusCode != http.StatusFound {
+		t.Fatalf("idp %d", upstream.StatusCode)
+	}
+	callback, err := browser.Get(upstream.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return browser, socialPage{StatusCode: callback.StatusCode, Body: readBody(t, callback), Location: callback.Header.Get("Location")}
 }
 
 func socialProvider(issuer string) config.SocialProvider {

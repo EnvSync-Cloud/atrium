@@ -196,6 +196,9 @@ func (s *UserService) reserveEmail(userID, email string) error {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
+		if errors.Is(err, repository.ErrAmbiguousEmail) {
+			return ErrEmailTaken
+		}
 		return err
 	}
 	if existing == nil || existing.ID == userID {

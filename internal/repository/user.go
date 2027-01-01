@@ -3,6 +3,7 @@ package repository
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -12,6 +13,10 @@ import (
 	"github.com/bravo68web/atrium/internal/models"
 	"github.com/bravo68web/atrium/internal/telemetry"
 )
+
+// ErrAmbiguousEmail means more than one user matches the normalized mailbox.
+// Callers must fail closed instead of using an arbitrary row.
+var ErrAmbiguousEmail = errors.New("ambiguous email")
 
 const userColumns = `id, username, password_hash, COALESCE(email, ''), COALESCE(phone_number, ''), created_at,
 	last_login_at, COALESCE(email_verified, 0), COALESCE(disabled, 0), COALESCE(given_name, ''), COALESCE(family_name, ''), COALESCE(attributes, '{}'), COALESCE(user_metadata, '{}'), COALESCE(migration_pending, 0)`
@@ -137,10 +142,33 @@ func (r *UserRepository) GetByUsername(username string) (*models.User, error) {
 
 func (r *UserRepository) GetByEmail(email string) (*models.User, error) {
 	defer telemetry.Step("repository.UserRepository.GetByEmail")()
-	// Case-insensitive and trimmed so " Ada@Example.com " matches the stored
-	// mailbox. Writes already run normalizeEmail; this covers provider claims
-	// and any legacy row with surrounding whitespace.
-	return scanUser(r.db.QueryRow(`SELECT `+userColumns+` FROM users WHERE lower(trim(email)) = lower(trim(?))`, email).Scan)
+	// Case-insensitive and trimmed so " Ada@Example.com " matches a stored
+	// mailbox, including one legacy row that still has surrounding whitespace.
+	// Two rows that trim to the same address are not a unique match: QueryRow
+	// would pick one of them, so this fails closed instead.
+	rows, err := r.db.Query(`SELECT `+userColumns+` FROM users WHERE lower(trim(email)) = lower(trim(?)) LIMIT 2`, email)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var found *models.User
+	for rows.Next() {
+		user, err := scanUser(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		if found != nil {
+			return nil, ErrAmbiguousEmail
+		}
+		found = user
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if found == nil {
+		return nil, sql.ErrNoRows
+	}
+	return found, nil
 }
 
 func (r *UserRepository) List() ([]*models.User, error) {

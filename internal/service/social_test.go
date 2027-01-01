@@ -13,6 +13,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/bravo68web/atrium/internal/config"
+	"github.com/bravo68web/atrium/internal/models"
 	"github.com/bravo68web/atrium/internal/repository"
 	"github.com/bravo68web/atrium/internal/social"
 	"github.com/bravo68web/atrium/internal/testpg"
@@ -283,6 +284,7 @@ func TestSocialVerifiedEmailLinksExistingPasswordAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	markEmailVerified(t, users, existing)
 	shown = "  Ada@Example.COM "
 	result, _, err := beginAndComplete(t, svc, "code-link")
 	if err != nil {
@@ -339,6 +341,7 @@ func TestSocialVerifiedEmailLinksWhenRegistrationDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	markEmailVerified(t, users, existing)
 	result, _, err := beginAndComplete(t, svc, "code-existing")
 	if err != nil {
 		t.Fatalf("err = %v", err)
@@ -401,6 +404,7 @@ func TestSocialDisabledAccountIsNotLinked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	existing.EmailVerified = true
 	existing.Disabled = true
 	if err := users.UpdateProfile(existing); err != nil {
 		t.Fatal(err)
@@ -462,6 +466,7 @@ func TestSocialGitHubVerifiedEmailLinksExistingPasswordAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	markEmailVerified(t, users, existing)
 
 	verified = false
 	denied, _, err := beginAndComplete(t, svc, "code-gh-unverified")
@@ -784,6 +789,14 @@ func assertStoredReturn(t *testing.T, result SocialResult) {
 	}
 	if result.User != nil {
 		t.Fatal("upstream failure created a user")
+	}
+}
+
+func markEmailVerified(t *testing.T, users *UserService, user *models.User) {
+	t.Helper()
+	user.EmailVerified = true
+	if err := users.UpdateProfile(user); err != nil {
+		t.Fatal(err)
 	}
 }
 
