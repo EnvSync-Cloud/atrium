@@ -130,6 +130,13 @@ func (s *SocialService) provider(id string) (config.SocialProvider, bool) {
 	return config.SocialProvider{}, false
 }
 
+// ProviderEnabled reports whether id is configured, enabled, and has credentials.
+func (s *SocialService) ProviderEnabled(id string) bool {
+	defer telemetry.Step("service.SocialService.ProviderEnabled")()
+	_, ok := s.provider(id)
+	return ok
+}
+
 // Begin stores a single-use state and returns the upstream authorization URL.
 func (s *SocialService) Begin(ctx context.Context, id string, params map[string]string) (string, error) {
 	defer telemetry.Step("service.SocialService.Begin")()
@@ -179,52 +186,89 @@ func (s *SocialService) Begin(ctx context.Context, id string, params map[string]
 	return social.AuthorizeURL(resolved, s.redirectURI(id), state, nonce, challenge)
 }
 
-// Complete exchanges the code and finds or creates the local user.
-func (s *SocialService) Complete(ctx context.Context, id, code, state string) (SocialResult, error) {
-	defer telemetry.Step("service.SocialService.Complete")()
-	if state == "" {
-		return SocialResult{}, ErrSocialState
-	}
-	raw, ok := s.provider(id)
-	if !ok {
-		return SocialResult{}, ErrSocialProviderNotFound
+// SocialPending is a social login state row after it has been consumed.
+// Params still carry envsync_return_to when the start request stored one.
+// Verifier and Nonce are only useful for a later code exchange.
+type SocialPending struct {
+	Params   map[string]string
+	Verifier string
+	Nonce    string
+}
+
+// TakeLogin consumes the single-use state row and does not contact the
+// provider. The provider does not have to still be enabled, so a callback can
+// recover envsync_return_to after the operator turns the provider off.
+// An empty, reused, or mismatched state returns ErrSocialState and no params.
+// An expired row returns ErrSocialState plus the stored params.
+func (s *SocialService) TakeLogin(id, state string) (SocialPending, error) {
+	defer telemetry.Step("service.SocialService.TakeLogin")()
+	if s == nil || s.repo == nil || state == "" {
+		return SocialPending{}, ErrSocialState
 	}
 	row, err := s.repo.Consume(state, id)
 	if err != nil {
-		return SocialResult{}, ErrSocialState
+		return SocialPending{}, ErrSocialState
 	}
-	// The state row is already consumed. Every later failure has to carry the
-	// stored params so the callback can honour an allowlisted envsync_return_to
-	// and 302 back to the landing page instead of rendering Atrium HTML.
-	// The callback checks the allowlist again before it redirects.
+	pending := SocialPending{Params: row.Params, Verifier: row.Verifier, Nonce: row.Nonce}
+	if pending.Params == nil {
+		pending.Params = map[string]string{}
+	}
+	// The state row is already consumed. Carry the stored params so the
+	// callback can still honour an allowlisted envsync_return_to.
 	if time.Now().After(row.ExpiresAt) {
-		return SocialResult{Params: row.Params}, ErrSocialState
+		return pending, ErrSocialState
+	}
+	return pending, nil
+}
+
+// Complete exchanges the code and finds or creates the local user.
+// A successful result is only possible for a state row that TakeLogin accepts.
+func (s *SocialService) Complete(ctx context.Context, id, code, state string) (SocialResult, error) {
+	defer telemetry.Step("service.SocialService.Complete")()
+	pending, err := s.TakeLogin(id, state)
+	if err != nil {
+		return SocialResult{Params: pending.Params}, err
+	}
+	return s.CompletePending(ctx, id, code, pending)
+}
+
+// CompletePending exchanges code for a pending state that TakeLogin already
+// consumed. It does not read a return URL from anywhere except pending.Params.
+func (s *SocialService) CompletePending(ctx context.Context, id, code string, pending SocialPending) (SocialResult, error) {
+	defer telemetry.Step("service.SocialService.CompletePending")()
+	params := pending.Params
+	if params == nil {
+		params = map[string]string{}
+	}
+	raw, ok := s.provider(id)
+	if !ok {
+		return SocialResult{Params: params}, ErrSocialProviderNotFound
 	}
 	if code == "" {
-		return SocialResult{Params: row.Params}, ErrSocialState
+		return SocialResult{Params: params}, ErrSocialState
 	}
 	resolved, err := social.Resolve(raw)
 	if err != nil {
-		return SocialResult{Params: row.Params}, err
+		return SocialResult{Params: params}, err
 	}
 	resolved, err = s.upstream.Prepare(ctx, resolved)
 	if err != nil {
-		return SocialResult{Params: row.Params}, err
+		return SocialResult{Params: params}, err
 	}
 	redirectURI := s.redirectURI(id)
-	tok, err := s.upstream.Exchange(ctx, resolved, redirectURI, code, row.Verifier)
+	tok, err := s.upstream.Exchange(ctx, resolved, redirectURI, code, pending.Verifier)
 	if err != nil {
-		return SocialResult{Params: row.Params}, err
+		return SocialResult{Params: params}, err
 	}
-	profile, err := s.upstream.Profile(ctx, resolved, redirectURI, tok, row.Nonce)
+	profile, err := s.upstream.Profile(ctx, resolved, redirectURI, tok, pending.Nonce)
 	if err != nil {
-		return SocialResult{Params: row.Params}, err
+		return SocialResult{Params: params}, err
 	}
 	user, err := s.findOrCreate(id, profile)
 	if err != nil {
-		return SocialResult{Params: row.Params, Profile: profile}, err
+		return SocialResult{Params: params, Profile: profile}, err
 	}
-	return SocialResult{User: user, Params: row.Params, Profile: profile}, nil
+	return SocialResult{User: user, Params: params, Profile: profile}, nil
 }
 
 // ReturnToAllowed reports whether `returnTo` is in the configured allowlist

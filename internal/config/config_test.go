@@ -126,6 +126,43 @@ func TestSocialValidation(t *testing.T) {
 	}
 }
 
+func TestHostedAuthURLValidation(t *testing.T) {
+	if DefaultConfig().Social.HostedAuthURL != "" {
+		t.Fatal("hosted_auth_url must default to empty")
+	}
+	cfg := DefaultConfig()
+	if err := ValidateSocial(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Social.HostedAuthURL = "https://envsync.cloud/auth"
+	if err := ValidateSocial(cfg); err == nil {
+		t.Fatal("expected hosted_auth_url outside the allowlist to fail")
+	}
+	cfg.Social.ReturnAllowlist = []string{"https://envsync.cloud/auth"}
+	cfg.Social.HostedAuthURL = " https://envsync.cloud/auth "
+	if err := ValidateSocial(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Social.HostedAuthURL != "https://envsync.cloud/auth" {
+		t.Fatalf("hosted_auth_url = %q", cfg.Social.HostedAuthURL)
+	}
+	cfg.Social.HostedAuthURL = "javascript:alert(1)"
+	cfg.Social.ReturnAllowlist = []string{"javascript:alert(1)"}
+	if err := ValidateSocial(cfg); err == nil {
+		t.Fatal("expected a non-http hosted_auth_url to fail")
+	}
+	parsed, err := Parse([]byte("social:\n  hosted_auth_url: https://EnvSync.cloud/auth\n  return_allowlist:\n    - https://envsync.cloud/auth\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Social.HostedAuthURL != "https://EnvSync.cloud/auth" {
+		t.Fatalf("parsed hosted_auth_url = %q", parsed.Social.HostedAuthURL)
+	}
+	if _, err := Parse([]byte("social:\n  hosted_auth_url: https://evil.example/auth\n")); err == nil {
+		t.Fatal("expected parse to reject a hosted_auth_url that is not allowlisted")
+	}
+}
+
 func TestNotifyType(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Normalize()
