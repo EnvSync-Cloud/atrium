@@ -106,6 +106,9 @@ smtp:
 
 social:
   providers: []
+  # return_allowlist: []
+  # hosted_auth_url must be one of those URLs. Leave it unset for self-hosting.
+  # hosted_auth_url: ""
 
 branding:
   product_name: "Atrium"

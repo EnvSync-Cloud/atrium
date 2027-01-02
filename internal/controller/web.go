@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -141,6 +142,15 @@ func (c *WebController) renderPage(w http.ResponseWriter, r *http.Request, page,
 	}
 	secure := c != nil && c.cfg != nil && c.cfg.Server.TLS.Enabled
 	extra["CSRFToken"] = issueCSRF(w, r, secure)
+	switch page {
+	case "login.html", "mfa.html", "mfa_enroll.html":
+		setNoStore(w)
+	}
+	if page == "mfa.html" {
+		if _, ok := extra["ShowHostedCancel"]; !ok {
+			extra["ShowHostedCancel"] = c.hostedAuthURL() != ""
+		}
+	}
 	if c != nil && c.cfg != nil {
 		extra["BotProvider"] = c.cfg.Security.BotProtection.Provider
 		extra["BotSiteKey"] = c.cfg.Security.BotProtection.SiteKey
@@ -459,6 +469,7 @@ func (c *WebController) HandlePushApprove(w http.ResponseWriter, r *http.Request
 
 func (c *WebController) HandleLoginPage(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleLoginPage")()
+	setNoStore(w)
 	params := extractOAuthParams(r)
 	c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
 		"Error":     "",
@@ -468,6 +479,7 @@ func (c *WebController) HandleLoginPage(w http.ResponseWriter, r *http.Request) 
 
 func (c *WebController) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleLogin")()
+	setNoStore(w)
 	_ = r.ParseForm()
 	if !csrfOK(r) {
 		rejectCSRF(w)
@@ -913,6 +925,7 @@ func paramsQuery(params map[string]string) string {
 
 func (c *WebController) HandleSocialStart(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleSocialStart")()
+	setNoStore(w)
 	if c.social == nil {
 		http.NotFound(w, r)
 		return
@@ -930,6 +943,10 @@ func (c *WebController) HandleSocialStart(w http.ResponseWriter, r *http.Request
 			return
 		}
 		params[service.EnvsyncReturnParam] = returnTo
+		// The callback can lose the state row (Back, Forward, reload). The
+		// cookie lets that browser return to the same allowlisted URL. It is
+		// not accepted as proof that the login succeeded.
+		c.setSocialFlowCookie(w, returnTo)
 	}
 	authURL, err := c.social.Begin(r.Context(), chi.URLParam(r, "provider"), params)
 	if errors.Is(err, service.ErrSocialProviderNotFound) {
@@ -958,86 +975,203 @@ func (c *WebController) HandleSocialStart(w http.ResponseWriter, r *http.Request
 
 func (c *WebController) HandleSocialCallback(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleSocialCallback")()
+	setNoStore(w)
 	if c.social == nil {
 		http.NotFound(w, r)
 		return
 	}
 	id := chi.URLParam(r, "provider")
-	result, err := c.social.Complete(r.Context(), id, r.URL.Query().Get("code"), r.URL.Query().Get("state"))
-	params := result.Params
+	// envsync_return_to on this request is ignored. The return URL comes from
+	// the consumed state row, the signed flow cookie, or social.hosted_auth_url.
+	upstreamErr := strings.TrimSpace(r.URL.Query().Get("error"))
+	pending, takeErr := c.social.TakeLogin(id, strings.TrimSpace(r.URL.Query().Get("state")))
+	params := pending.Params
 	if params == nil {
 		params = map[string]string{}
 	}
 
-	returnTo := strings.TrimSpace(params[service.EnvsyncReturnParam])
-	headless := returnTo != "" && c.social.ReturnToAllowed(returnTo)
+	// Classify the provider error before any code exchange. A disabled or
+	// unknown provider still resolves a return URL from state, the cookie, or
+	// the hosted auth URL so the browser is not left on Atrium's login page.
+	if !c.social.ProviderEnabled(id) || upstreamErr != "" || takeErr != nil {
+		code := service.SocialErrorInvalidState
+		switch {
+		case !c.social.ProviderEnabled(id):
+			code = "provider_not_found"
+		case upstreamErr == "access_denied":
+			code = service.SocialErrorCancelled
+		case upstreamErr != "":
+			code = service.SocialErrorProviderRejected
+		}
+		c.finishSocialCallbackError(w, r, params, id, service.SocialResult{}, code, false)
+		return
+	}
 
+	result, err := c.social.CompletePending(r.Context(), id, strings.TrimSpace(r.URL.Query().Get("code")), pending)
+	if result.Params == nil {
+		result.Params = params
+	}
+	if err != nil {
+		c.finishSocialCallbackError(w, r, result.Params, id, result, socialErrorCode(err), socialErrorBenign(err))
+		return
+	}
+	// Success stays bound to the return URL stored with this unused state.
+	// The flow cookie and hosted_auth_url are error destinations only.
+	returnTo := strings.TrimSpace(result.Params[service.EnvsyncReturnParam])
+	if c.social.ReturnToAllowed(returnTo) {
+		c.socialReturn(w, r, returnTo, id, result, "")
+		return
+	}
+	c.finishLogin(w, r, result.User, result.Params)
+}
+
+type socialReturnSource int
+
+const (
+	socialReturnNone socialReturnSource = iota
+	socialReturnState
+	socialReturnCookie
+	socialReturnHosted
+)
+
+// resolveSocialReturn picks an error destination. errorsOnly is false for a
+// successful login, which may use only the return URL stored in the state row.
+func (c *WebController) resolveSocialReturn(stored string, r *http.Request, errorsOnly bool) (string, socialReturnSource) {
+	if c == nil || c.social == nil {
+		return "", socialReturnNone
+	}
+	if c.social.ReturnToAllowed(stored) {
+		return stored, socialReturnState
+	}
+	if !errorsOnly {
+		return "", socialReturnNone
+	}
+	if got := c.socialFlowReturn(r); got != "" {
+		return got, socialReturnCookie
+	}
+	if got := c.social.HostedAuthURL(); got != "" {
+		return got, socialReturnHosted
+	}
+	return "", socialReturnNone
+}
+
+func (c *WebController) finishSocialCallbackError(w http.ResponseWriter, r *http.Request, params map[string]string, provider string, result service.SocialResult, code string, benign bool) {
+	defer telemetry.Step("controller.WebController.finishSocialCallbackError")()
+	if params == nil {
+		params = map[string]string{}
+	}
+	dest, source := c.resolveSocialReturn(strings.TrimSpace(params[service.EnvsyncReturnParam]), r, true)
+	if source == socialReturnNone || dest == "" {
+		if code == "provider_not_found" {
+			http.NotFound(w, r)
+			return
+		}
+		if code == "social_registration_disabled" {
+			writeHTMLStatus(w, http.StatusForbidden, "Social registration is disabled", "Social registration is disabled. Sign in with an existing account.")
+			return
+		}
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": socialPageError(code),
+		})
+		return
+	}
+	// Cookie and hosted_auth_url are fallbacks. They get an error ticket with
+	// an empty profile so a lost state cannot mint a user or carry identity.
+	if source != socialReturnState || !benign {
+		c.socialReturnError(w, r, dest, "", provider, code)
+		return
+	}
+	c.socialReturn(w, r, dest, provider, result, code)
+}
+
+func socialErrorCode(err error) string {
 	switch {
 	case errors.Is(err, service.ErrSocialProviderNotFound):
-		if headless {
-			c.socialReturnError(w, r, returnTo, "", id, "provider_not_found")
-			return
-		}
-		http.NotFound(w, r)
+		return "provider_not_found"
 	case errors.Is(err, service.ErrSocialRegistrationDisabled):
-		if headless {
-			// Benign outcome — the consumer app decides what to do (e.g. route
-			// the verified email through an OTP + link flow). Never show an
-			// Atrium HTML page to a landing-return subject.
-			c.socialReturn(w, r, returnTo, id, result, "social_registration_disabled")
-			return
-		}
-		writeHTMLStatus(w, http.StatusForbidden, "Social registration is disabled", "Social registration is disabled. Sign in with an existing account.")
+		return "social_registration_disabled"
 	case errors.Is(err, service.ErrSocialEmailInUse):
-		if headless {
-			c.socialReturn(w, r, returnTo, id, result, "email_in_use")
-			return
-		}
-		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
-			"Error": "An account with this email already exists. Sign in with your password.",
-		})
+		return "email_in_use"
 	case errors.Is(err, service.ErrSocialEmailMissing):
-		if headless {
-			// Benign outcome — the subject came back with no verified email so
-			// Atrium refused to mint a directory user. Hand the ticket back so
-			// the consumer app can surface the right copy on the same card.
-			c.socialReturn(w, r, returnTo, id, result, "email_missing")
-			return
-		}
-		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
-			"Error": "Your provider didn't return a verified email. Sign in another way.",
-		})
+		return "email_missing"
 	case errors.Is(err, service.ErrSocialAccountDisabled):
-		if headless {
-			c.socialReturnError(w, r, returnTo, "", id, "account_disabled")
-			return
-		}
-		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
-			"Error": "Invalid credentials",
-		})
+		return "account_disabled"
 	case errors.Is(err, service.ErrSocialState):
-		if headless {
-			c.socialReturnError(w, r, returnTo, "", id, "invalid_state")
-			return
-		}
-		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
-			"Error": "Sign-in could not be completed. Try again.",
-		})
-	case err != nil:
-		if headless {
-			c.socialReturnError(w, r, returnTo, "", id, "provider_rejected")
-			return
-		}
-		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
-			"Error": "The identity provider rejected the sign-in.",
-		})
+		return service.SocialErrorInvalidState
 	default:
-		if headless {
-			c.socialReturn(w, r, returnTo, id, result, "")
-			return
-		}
-		c.finishLogin(w, r, result.User, params)
+		return service.SocialErrorProviderRejected
 	}
+}
+
+func socialErrorBenign(err error) bool {
+	return errors.Is(err, service.ErrSocialRegistrationDisabled) ||
+		errors.Is(err, service.ErrSocialEmailInUse) ||
+		errors.Is(err, service.ErrSocialEmailMissing)
+}
+
+func socialPageError(code string) string {
+	switch code {
+	case service.SocialErrorCancelled:
+		return "Sign-in was cancelled."
+	case "email_in_use":
+		return "An account with this email already exists. Sign in with your password."
+	case "email_missing":
+		return "Your provider didn't return a verified email. Sign in another way."
+	case "account_disabled":
+		return "Invalid credentials"
+	case service.SocialErrorInvalidState:
+		return "Sign-in could not be completed. Try again."
+	default:
+		return "The identity provider rejected the sign-in."
+	}
+}
+
+func (c *WebController) setSocialFlowCookie(w http.ResponseWriter, returnTo string) {
+	if c == nil || c.social == nil || w == nil {
+		return
+	}
+	value, err := c.social.SealFlow(returnTo, time.Now())
+	if err != nil || value == "" {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     service.SocialFlowCookie,
+		Value:    value,
+		Path:     "/login/social",
+		MaxAge:   int(service.SocialFlowTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (c *WebController) socialFlowReturn(r *http.Request) string {
+	if c == nil || c.social == nil || r == nil {
+		return ""
+	}
+	cookie, err := r.Cookie(service.SocialFlowCookie)
+	if err != nil || strings.TrimSpace(cookie.Value) == "" {
+		return ""
+	}
+	got, ok := c.social.OpenFlow(cookie.Value, time.Now())
+	if !ok {
+		return ""
+	}
+	return got
+}
+
+func (c *WebController) hostedAuthURL() string {
+	if c == nil || c.social == nil {
+		return ""
+	}
+	return c.social.HostedAuthURL()
+}
+
+func setNoStore(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
 }
 
 // socialReturn issues a one-shot ticket carrying the social outcome and
@@ -1201,20 +1335,30 @@ func (c *WebController) finishSocialHandoff(w http.ResponseWriter, r *http.Reque
 // where Atrium has no verified identity to hand off.
 func (c *WebController) socialReturnError(w http.ResponseWriter, r *http.Request, returnTo, _unused, provider, errorCode string) {
 	defer telemetry.Step("controller.WebController.socialReturnError")()
+	if c == nil || c.social == nil || !c.social.ReturnToAllowed(returnTo) {
+		http.Error(w, "return_to is not allowed", http.StatusBadRequest)
+		return
+	}
+	// Empty result: this ticket never carries a user, even when the caller
+	// recovered the URL from the flow cookie or hosted_auth_url.
 	ticket, err := c.social.IssueTicket(provider, service.SocialResult{}, errorCode, returnTo)
 	if err != nil {
-		http.Error(w, "could not issue ticket", http.StatusInternalServerError)
+		http.Redirect(w, r, appendNamedQuery(returnTo, "error", service.SocialErrorReturnFailed), http.StatusFound)
 		return
 	}
 	http.Redirect(w, r, appendTicket(returnTo, ticket), http.StatusFound)
 }
 
 func appendTicket(returnTo, ticket string) string {
+	return appendNamedQuery(returnTo, "ticket", ticket)
+}
+
+func appendNamedQuery(returnTo, key, value string) string {
 	sep := "?"
 	if strings.Contains(returnTo, "?") {
 		sep = "&"
 	}
-	return returnTo + sep + "ticket=" + url.QueryEscape(ticket)
+	return returnTo + sep + url.QueryEscape(key) + "=" + url.QueryEscape(value)
 }
 
 // HandleSocialTicketExchange trades the opaque code issued by the headless
@@ -1278,9 +1422,14 @@ func writeHTMLStatus(w http.ResponseWriter, status int, title, message string) {
 
 func (c *WebController) HandleMFA(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleMFA")()
+	setNoStore(w)
 	_ = r.ParseForm()
 	if !csrfOK(r) {
 		rejectCSRF(w)
+		return
+	}
+	if strings.TrimSpace(r.FormValue("action")) == "cancel" {
+		c.cancelHostedMFA(w, r)
 		return
 	}
 	code := r.FormValue("code")
@@ -1313,12 +1462,44 @@ func (c *WebController) HandleMFA(w http.ResponseWriter, r *http.Request) {
 	c.redirectAfterLogin(w, r, params)
 }
 
+// cancelHostedMFA revokes the pending browser session and returns to
+// social.hosted_auth_url. When that URL is unset the session stays, which is
+// the self-host MFA page. The redirect is an error ticket, never a login.
+func (c *WebController) cancelHostedMFA(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.cancelHostedMFA")()
+	hosted := c.hostedAuthURL()
+	params := extractOAuthParamsFromForm(r)
+	if hosted == "" {
+		session := c.getSession(r)
+		if session == nil {
+			http.Redirect(w, r, "/login?"+r.Form.Encode(), http.StatusFound)
+			return
+		}
+		c.renderPage(w, r, "mfa.html", "Two-Factor Authentication", "Two-Factor Authentication", params, map[string]any{
+			"Error": "",
+		})
+		return
+	}
+	provider := ""
+	if session := c.getSession(r); session != nil && c.social != nil {
+		handoff, err := c.social.TakeMFAReturn(session.ID)
+		if err == nil || handoff.Provider != "" {
+			provider = handoff.Provider
+		}
+	}
+	if c.oauthHandler != nil {
+		c.oauthHandler.ClearSession(w, r)
+	}
+	c.socialReturnError(w, r, hosted, "", provider, service.SocialErrorCancelled)
+}
+
 // ──────────────────────────────────────────────
 // MFA Enrollment Flow
 // ──────────────────────────────────────────────
 
 func (c *WebController) HandleMFAEnrollPage(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleMFAEnrollPage")()
+	setNoStore(w)
 	session := c.getSession(r)
 	if session == nil || !session.Authenticated {
 		http.Redirect(w, r, "/login?"+r.URL.RawQuery, http.StatusFound)
@@ -1346,6 +1527,7 @@ func (c *WebController) HandleMFAEnrollPage(w http.ResponseWriter, r *http.Reque
 
 func (c *WebController) HandleMFAEnrollVerify(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleMFAEnrollVerify")()
+	setNoStore(w)
 	_ = r.ParseForm()
 	if !csrfOK(r) {
 		rejectCSRF(w)

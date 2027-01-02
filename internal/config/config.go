@@ -257,11 +257,18 @@ type SocialConfig struct {
 	Providers []SocialProvider `yaml:"providers"`
 
 	// ReturnAllowlist lists exact URLs that a social start request may pass
-	// via the `return_to` query parameter. When the callback matches a listed
-	// URL, Atrium redirects there with a one-time opaque ticket instead of
-	// rendering any Atrium HTML (success or error). Consumer apps trade the
+	// via the `envsync_return_to` query parameter. When the callback matches a
+	// listed URL, Atrium redirects there with a one-time opaque ticket instead
+	// of rendering any Atrium HTML (success or error). Consumer apps trade the
 	// ticket for the verified profile at `POST /login/social/ticket/exchange`.
 	ReturnAllowlist []string `yaml:"return_allowlist"`
+
+	// HostedAuthURL is an optional exact URL from ReturnAllowlist. When it is
+	// set, social cancel and error callbacks, and the MFA cancel action, can
+	// return there even if the browser no longer has a usable state row.
+	// Empty preserves the built-in login and MFA pages for self-hosting.
+	// It is never a success destination and never authorizes a user ticket.
+	HostedAuthURL string `yaml:"hosted_auth_url,omitempty"`
 }
 
 type MFAConfig struct {
@@ -927,6 +934,9 @@ func ValidateSocial(cfg *Config) error {
 	if cfg == nil {
 		return fmt.Errorf("config is nil")
 	}
+	if err := validateHostedAuthURL(cfg); err != nil {
+		return err
+	}
 	seen := map[string]bool{}
 	for _, p := range cfg.Social.Providers {
 		if !socialIDPattern.MatchString(p.ID) {
@@ -962,6 +972,30 @@ func ValidateSocial(cfg *Config) error {
 		}
 	}
 	return nil
+}
+
+// validateHostedAuthURL stores the trimmed hosted URL. An empty value is the
+// self-host default. A set value must be an absolute http(s) URL that is also
+// listed in social.return_allowlist.
+func validateHostedAuthURL(cfg *Config) error {
+	raw := strings.TrimSpace(cfg.Social.HostedAuthURL)
+	cfg.Social.HostedAuthURL = raw
+	if raw == "" {
+		return nil
+	}
+	if strings.ContainsAny(raw, "\r\n\\") || !absoluteHTTP(raw) {
+		return fmt.Errorf("social.hosted_auth_url must be an absolute http or https URL listed in social.return_allowlist")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.User != nil {
+		return fmt.Errorf("social.hosted_auth_url must be an absolute http or https URL listed in social.return_allowlist")
+	}
+	for _, allowed := range cfg.Social.ReturnAllowlist {
+		if strings.EqualFold(strings.TrimSpace(allowed), raw) {
+			return nil
+		}
+	}
+	return fmt.Errorf("social.hosted_auth_url must be listed in social.return_allowlist")
 }
 
 var reservedClaims = map[string]bool{

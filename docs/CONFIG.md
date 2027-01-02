@@ -471,7 +471,36 @@ social:
       enabled: true
       client_id: ""
       client_secret: ""
+  return_allowlist: []
+  hosted_auth_url: ""
 ```
+
+`social.return_allowlist` is the exact URLs a social start may pass as
+`envsync_return_to`. A match makes the callback redirect there with a
+one-time `ticket` instead of rendering an Atrium page. An empty list
+trusts nothing.
+
+`social.hosted_auth_url` is optional and empty by default. When it is
+set it must be one of those allowlist URLs. Cancel, a lost or replayed
+state, a disabled provider, and the MFA cancel action can return there.
+A successful login does not. Self-host installs leave it empty and keep
+the built-in login and MFA pages.
+
+The callback contract for a consumer on an allowlisted URL:
+
+- `302` to `{url}?ticket={opaque}`. `POST /login/social/ticket/exchange`
+  returns JSON. `error_code` is empty on success. `social_cancelled` is
+  an upstream `access_denied` or a cancelled MFA challenge.
+  `provider_rejected` is any other upstream `error`. `invalid_state` is
+  a missing, reused, or expired state with no upstream error.
+  `provider_not_found` means the provider is unknown or disabled.
+  Benign codes `email_in_use`, `email_missing`, and
+  `social_registration_disabled` are issued only for the return URL that
+  was stored with a valid state.
+- A cookie or `hosted_auth_url` fallback is an error ticket with no
+  user and no profile. It never completes the login.
+- If that error ticket cannot be stored, the redirect is
+  `{url}?error=social_return_failed` with no ticket.
 
 ## Cross-app access
 

@@ -60,7 +60,7 @@ Key package boundaries:
 **Web Pages:**
 - `/login` - Login form
 - `/register` - Registration form. `security.disable_registration` returns 403 for this page, `POST /register`, and `POST /api/account/register`. Management `POST /api/users` still creates users.
-- `/login/social/{id}` - Social login. Providers live in `social.providers`. `security.disable_social_registration` blocks creating an account from that callback.
+- `/login/social/{id}` - Social login. Providers live in `social.providers`. `security.disable_social_registration` blocks creating an account from that callback. `social.return_allowlist` opts those starts into a headless ticket redirect. Optional `social.hosted_auth_url` (itself on that list) is the error and MFA-cancel destination when state is missing. It is empty by default. Success still requires a valid unused state.
 - `/consent` - OIDC consent screen
 - `/organization` - Organization selector. Shown when a signed-in user belongs to more than one organization and the client is not bound to one organization and the request did not name one.
 - `/mfa/enroll` - TOTP enrollment with QR code
