@@ -145,6 +145,7 @@ func (h *Handler) discoveryKey() string {
 		strings.Join(c.OIDC.SupportedGrantTypes, "\x00"),
 		strings.Join(c.OIDC.SupportedAuthMethods, "\x00"),
 		strings.Join(c.OIDC.SupportedClaims, "\x00"),
+		c.DeviceVerificationURI(),
 	}, "\x1f")
 }
 
@@ -164,6 +165,7 @@ func (h *Handler) discoveryDocument() map[string]any {
 		"revocation_endpoint":                              issuer + "/oauth/revoke",
 		"introspection_endpoint":                           issuer + "/oauth/introspect",
 		"device_authorization_endpoint":                    issuer + "/oauth/device",
+		"device_verification_uri":                          h.cfg.DeviceVerificationURI(),
 		"pushed_authorization_request_endpoint":            issuer + "/oauth/par",
 		"backchannel_authentication_endpoint":              issuer + "/oauth/bc-authorize",
 		"scopes_supported":                                 h.cfg.OIDC.SupportedScopes,

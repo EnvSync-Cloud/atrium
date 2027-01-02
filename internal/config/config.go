@@ -55,6 +55,7 @@ type Config struct {
 	XAA          XAAConfig          `yaml:"xaa"`
 	Debug        DebugConfig        `yaml:"debug"`
 	Dashboard    DashboardConfig    `yaml:"dashboard"`
+	Device       DeviceConfig       `yaml:"device,omitempty"`
 	// File is the path Load read. The dashboard writes this file. It is not a YAML key.
 	File string `yaml:"-"`
 }
@@ -574,6 +575,9 @@ func ValidateReady(cfg *Config) error {
 	if err := ValidateRegistration(cfg); err != nil {
 		return err
 	}
+	if err := ValidateDevice(cfg); err != nil {
+		return err
+	}
 	if strings.TrimSpace(cfg.Security.DataKey) != "" {
 		if _, err := DecodeDataKey(cfg.Security.DataKey); err != nil {
 			return err
@@ -703,6 +707,7 @@ func (c *Config) Normalize() {
 	c.normalizeXAA()
 	c.normalizeOptionalScopes()
 	c.normalizeWebAuthn()
+	c.Device.VerificationURI = strings.TrimSpace(c.Device.VerificationURI)
 }
 
 func (c *Config) normalizeOptionalScopes() {

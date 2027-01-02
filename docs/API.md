@@ -360,6 +360,9 @@ GET    /api/refresh-tokens
 POST   /api/refresh-tokens/{id}/revoke
 
 POST   /api/devices/approve
+POST   /api/devices/lookup
+POST   /api/devices/consent/approve
+POST   /api/devices/deny
 ```
 
 `POST /api/devices/approve` is a management client-credentials call
@@ -371,6 +374,43 @@ tokens. Repeating the same `user_code` and `user_id` returns 200.
 A missing code or user is 404. An expired grant is 400
 `expired_token`. A denied grant, or a grant already approved for a
 different user, is 409. This is not the browser page `POST /device`.
+Onboarding still uses this call. It does not record scope consent or
+the approving browser session.
+
+The hosted device page uses three other management calls. Each one
+requires the same client-credentials token, sends `Cache-Control:
+no-store`, and never returns `device_code`, tokens, or other secrets.
+A browser or user access token is rejected.
+
+`POST /api/devices/lookup` reads a grant by `{"user_code"}`. The 200
+body is `user_code`, `client_id`, `client_name`, `scopes` (each with
+`name`, `label`, `description`, and `optional`), `status`, and
+`expires_at` in RFC3339. An unknown code is 404 `not_found`. An expired
+grant is 400 `expired_token`.
+
+`POST /api/devices/consent/approve` body is `user_code`, `user_id`,
+and at least one of `access_token`, `refresh_token`, or `session_id`.
+`optional_scopes` lists the optional scopes the user opted into.
+`token_vault` is granted only when it is in that list. The 200 body is
+`status` `approved`, `user_code`, `client_id`, and the granted `scopes`.
+Atrium resolves the browser session from `access_token`, then
+`refresh_token`, then `session_id`. The session must be active, belong
+to `user_id`, and satisfy MFA and password-pending rules. That session
+and its auth time are stored, and the session records the client.
+An expired or unknown token is skipped in that order. A token for a
+different user, or a token whose own session fails those checks, is
+403 `access_denied` and does not fall through.
+
+`POST /api/devices/deny` takes the same identity fields. The 200 body
+is `status` `denied`, `user_code`, and `client_id`.
+
+For both consent calls, a disabled user is 403 `access_denied`. A grant
+that is not pending, including a repeated or concurrent decision, is
+409 `invalid_grant`. Scope changes and the status change are one
+pending-only update. The approval queue moves only when that update wins.
+
+`device.verification_uri` sets `verification_uri` on `POST /oauth/device`
+and `device_verification_uri` in discovery. See [Config](CONFIG.md).
 
 Access-token and refresh-token lists use a public id and omit the
 secret. `POST /oauth/revoke` still takes the bearer the client holds.
