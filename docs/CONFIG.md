@@ -259,6 +259,33 @@ oidc:
 `init` fills `management` and `oidc.pairwise_salt`. The lists under
 `oidc` are the discovery defaults.
 
+## Device verification
+
+`device.verification_uri` is optional. Leave it empty and the device
+authorization response uses `{issuer}/device`, and `GET /device` stays
+Atrium's built-in page.
+
+Set an absolute URL when a hosted app shows the code entry page. A
+hosted EnvSync deployment uses `https://envsync.cloud/auth?mode=device`.
+The value must be `https`. `http` is accepted only for a loopback host
+(`localhost`, `127.0.0.1`, or `::1`). Credentials, fragments, and other
+schemes are rejected. The URL must not be this server's own `/device`
+page, because `GET /device` redirects there and that would loop.
+
+Fixed query parameters on that URL are kept. `verification_uri_complete`
+adds `&user_code=` when the URL already has a query, and `?user_code=`
+when it does not. The code is query-encoded. Discovery publishes the
+same page as `device_verification_uri`.
+
+```yaml
+device:
+  verification_uri: https://envsync.cloud/auth?mode=device
+```
+
+When the URL is set, `GET /device` redirects to it. Only `user_code`
+is copied from the request. Every other incoming parameter is dropped.
+`POST /device` is unchanged. When the setting is empty, nothing redirects.
+
 ## Sign-in and passwords
 
 `security.login_identifier` is `username` (the default) or `email`. The

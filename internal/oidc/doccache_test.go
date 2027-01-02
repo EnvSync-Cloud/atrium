@@ -13,6 +13,41 @@ import (
 	"github.com/bravo68web/atrium/internal/database"
 )
 
+func TestDiscoveryAdvertisesDeviceVerificationURI(t *testing.T) {
+	db, err := database.New(filepath.Join(t.TempDir(), "device-doc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Security.Issuer = "https://idp.example"
+	handler, err := NewHandler(db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := httptest.NewRecorder()
+	handler.HandleDiscovery(first, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
+	var doc map[string]any
+	if err := json.Unmarshal(first.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["device_verification_uri"] != "https://idp.example/device" {
+		t.Fatalf("default verification %v", doc["device_verification_uri"])
+	}
+	cfg.Device.VerificationURI = "https://envsync.cloud/auth?mode=device"
+	second := httptest.NewRecorder()
+	handler.HandleDiscovery(second, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
+	if err := json.Unmarshal(second.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["device_verification_uri"] != "https://envsync.cloud/auth?mode=device" {
+		t.Fatalf("custom verification %v body %s", doc["device_verification_uri"], second.Body.String())
+	}
+}
+
 func TestDiscoveryAndJWKSCache(t *testing.T) {
 	db, err := database.New(filepath.Join(t.TempDir(), "docs.db"))
 	if err != nil {

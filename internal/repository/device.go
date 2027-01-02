@@ -118,3 +118,23 @@ func (r *DeviceCodeRepository) Approve(deviceCode, userID, sessionID string, aut
 		userID, sessionID, at, deviceCode)
 	return pendingUpdate(res, err)
 }
+
+// ApprovePending sets the granted scopes and the approving session in one pending-only update.
+// A concurrent approve or deny matches no row.
+func (r *DeviceCodeRepository) ApprovePending(deviceCode, userID, sessionID string, authTime time.Time, scopes []string) error {
+	defer telemetry.Step("repository.DeviceCodeRepository.ApprovePending")()
+	if scopes == nil {
+		scopes = []string{}
+	}
+	raw, err := json.Marshal(scopes)
+	if err != nil {
+		return err
+	}
+	var at any
+	if !authTime.IsZero() {
+		at = authTime
+	}
+	res, err := r.db.Exec(`UPDATE device_codes SET status = 'approved', user_id = ?, session_id = ?, auth_time = ?, scopes = ? WHERE device_code = ? AND status = 'pending'`,
+		userID, sessionID, at, string(raw), deviceCode)
+	return pendingUpdate(res, err)
+}

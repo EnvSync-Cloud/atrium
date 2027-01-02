@@ -83,6 +83,24 @@ func (r *AuthCodeRepository) Get(code string) (*models.AuthorizationCode, error)
 	return ac, nil
 }
 
+// SessionIDByFamily returns the browser session stored with an authorization code in this refresh family.
+// An unknown family returns an empty id.
+func (r *AuthCodeRepository) SessionIDByFamily(familyID string) (string, error) {
+	defer telemetry.Step("repository.AuthCodeRepository.SessionIDByFamily")()
+	if r == nil || familyID == "" {
+		return "", nil
+	}
+	var sessionID string
+	err := r.db.QueryRow(`SELECT COALESCE(session_id, '') FROM authorization_codes WHERE family_id = ? AND COALESCE(session_id, '') != '' ORDER BY expires_at DESC LIMIT 1`, familyID).Scan(&sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return sessionID, nil
+}
+
 func (r *AuthCodeRepository) MarkUsed(code string) error {
 	defer telemetry.Step("repository.AuthCodeRepository.MarkUsed")()
 	res, err := r.db.Exec("UPDATE authorization_codes SET used = 1 WHERE code = ? AND used = 0", code)
