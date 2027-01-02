@@ -185,6 +185,20 @@ type SecurityConfig struct {
 	WebAuthn                  WebAuthnConfig      `yaml:"webauthn"`
 	MTLS                      MTLSConfig          `yaml:"mtls"`
 	DPoP                      DPoPConfig          `yaml:"dpop"`
+	// HostedOAuthUI sends interactive MCP login and consent to an external page.
+	// Enabled stays false unless set, so self-hosted installs keep /login and /consent.
+	HostedOAuthUI HostedOAuthUIConfig `yaml:"hosted_oauth_ui"`
+}
+
+// HostedOAuthUIConfig is the opt-in handoff to a hosted login and consent page.
+// The browser receives a short-lived signed flow token. Completion stays on
+// Atrium and requires the API secret from the confidential caller.
+type HostedOAuthUIConfig struct {
+	Enabled    bool          `yaml:"enabled"`
+	URL        string        `yaml:"url"`
+	SigningKey string        `yaml:"signing_key"`
+	APISecret  string        `yaml:"api_secret"`
+	Lifetime   time.Duration `yaml:"lifetime"`
 }
 
 type ManagementConfig struct {
@@ -582,6 +596,9 @@ func ValidateReady(cfg *Config) error {
 	if err := ValidateRegistration(cfg); err != nil {
 		return err
 	}
+	if err := ValidateHostedOAuthUI(cfg); err != nil {
+		return err
+	}
 	if err := ValidateDevice(cfg); err != nil {
 		return err
 	}
@@ -700,6 +717,9 @@ func (c *Config) Normalize() {
 	}
 	if c.Dashboard.SessionLifetime <= 0 {
 		c.Dashboard.SessionLifetime = 8 * time.Hour
+	}
+	if c.Security.HostedOAuthUI.Enabled && c.Security.HostedOAuthUI.Lifetime <= 0 {
+		c.Security.HostedOAuthUI.Lifetime = 10 * time.Minute
 	}
 
 	fallback := strings.TrimRight(strings.TrimSpace(c.Security.Issuer), "/")

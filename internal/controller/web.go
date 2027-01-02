@@ -990,6 +990,15 @@ func (c *WebController) HandleSocialCallback(w http.ResponseWriter, r *http.Requ
 		params = map[string]string{}
 	}
 
+	// Hosted MCP OAuth stores hosted_oauth_flow and also sets envsync_return_to
+	// to the hosted page. The one-time oauth_social code has to win over the
+	// social ticket return. A lost state has no flow id and uses the cancel
+	// path below.
+	if flowID := strings.TrimSpace(params["hosted_oauth_flow"]); flowID != "" && c.oauthHandler != nil && c.oauthHandler.HostedEnabled() {
+		c.finishHostedSocialFromPending(w, r, flowID, id, pending, takeErr)
+		return
+	}
+
 	// Classify the provider error before any code exchange. A disabled or
 	// unknown provider still resolves a return URL from state, the cookie, or
 	// the hosted auth URL so the browser is not left on Atrium's login page.

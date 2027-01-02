@@ -62,6 +62,14 @@ type Handler struct {
 	actorGrants  map[string]time.Time
 	deviceLogin  DeviceLogin
 	dcrLimit     *dcrpolicy.Limiter
+	// Hosted MCP OAuth UI. The hooks stay nil in production and let tests
+	// supply login, organization, and code issuance without a database.
+	hostedMu         sync.Mutex
+	hostedMFA        func(userID string) (bool, error)
+	hostedVerify     func(userID, code string) (bool, error)
+	hostedAuth       func(username, password string) (*models.User, error)
+	hostedOrgStateFn func(userID, requested, prompt string) (OrgScreen, []*models.Organization, error)
+	hostedIssue      func(flow *hostedFlow, scopes []string) (string, error)
 }
 
 // DeviceLogin binds a CIBA sign-in to a registered authenticator.

@@ -139,6 +139,13 @@ func (r *Router) setupRoutes() {
 	r.mux.Route("/oauth", func(r2 chi.Router) {
 		r2.Get("/authorize", r.oauthHandler.HandleAuthorize)
 		r2.Post("/authorize", r.oauthHandler.HandleAuthorize)
+		r2.Post("/hosted/context", r.oauthHandler.HandleHostedContext)
+		r2.Post("/hosted/login", r.oauthHandler.HandleHostedLogin)
+		r2.Post("/hosted/mfa", r.oauthHandler.HandleHostedMFA)
+		r2.Post("/hosted/organization", r.oauthHandler.HandleHostedOrganization)
+		r2.Post("/hosted/consent", r.oauthHandler.HandleHostedConsent)
+		r2.Post("/hosted/social/exchange", r.oauthHandler.HandleHostedSocialExchange)
+		r2.Get("/hosted/social/{provider}", r.webCtrl.HandleHostedSocialStart)
 		r2.Post("/token", r.oauthHandler.HandleToken)
 		r2.Post("/password-code", r.oauthHandler.HandlePasswordCode)
 		r2.Post("/revoke", r.oauthHandler.HandleRevoke)
