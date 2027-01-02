@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -224,7 +225,7 @@ func (h *Handler) signHostedToken(flow *hostedFlow, phase, nonce string) (string
 func (h *Handler) parseHostedToken(raw string) (*hostedClaims, error) {
 	defer telemetry.Step("oauth.Handler.parseHostedToken")()
 	raw = strings.TrimSpace(raw)
-	if raw == "" || len(raw) > 4096 || h == nil || h.cfg == nil {
+	if raw == "" || len(raw) > 4096 || h == nil || h.cfg == nil || !canonicalHostedJWT(raw) {
 		return nil, errHostedFlow
 	}
 	claims := &hostedClaims{}
@@ -238,6 +239,29 @@ func (h *Handler) parseHostedToken(raw string) (*hostedClaims, error) {
 		return nil, errHostedFlow
 	}
 	return claims, nil
+}
+
+// canonicalHostedJWT accepts only the canonical raw base64url of each segment.
+// An HS256 signature occupies 43 characters, and the last one carries two
+// unused bits that a non-strict decoder ignores.
+func canonicalHostedJWT(raw string) bool {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for i, part := range parts {
+		if part == "" {
+			return false
+		}
+		decoded, err := base64.RawURLEncoding.Strict().DecodeString(part)
+		if err != nil || base64.RawURLEncoding.EncodeToString(decoded) != part {
+			return false
+		}
+		if i == 2 && len(decoded) != sha256.Size {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Handler) saveHostedFlow(ctx context.Context, flow *hostedFlow) error {

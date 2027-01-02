@@ -1,7 +1,9 @@
 package oauth
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -116,14 +118,33 @@ func TestHostedTokenExpiryAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	last := token[len(token)-1]
-	replacement := byte('a')
-	if last == 'a' {
-		replacement = 'b'
-	}
-	flipped := token[:len(token)-1] + string(replacement)
-	if _, err := h.parseHostedToken(flipped); err == nil {
+	if _, err := h.parseHostedToken(tamperHostedSignature(t, token)); err == nil {
 		t.Fatal("tampered token was accepted")
+	}
+	if _, err := h.parseHostedToken(nonCanonicalHostedSignature(t, token)); err == nil {
+		t.Fatal("non-canonical token was accepted")
+	}
+	if _, err := h.parseHostedToken(newlineHostedSignature(t, token)); err == nil {
+		t.Fatal("non-canonical token with a newline was accepted")
+	}
+	for i := 0; i < 64; i++ {
+		signed, err := h.signHostedToken(&hostedFlow{
+			ID:        "flow-sweep",
+			ExpiresAt: time.Now().Add(time.Minute),
+			Phase:     hostedPhaseStart,
+		}, hostedPhaseStart, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.parseHostedToken(signed); err != nil {
+			t.Fatalf("valid token %d: %v", i, err)
+		}
+		if _, err := h.parseHostedToken(tamperHostedSignature(t, signed)); err == nil {
+			t.Fatalf("tampered token %d was accepted", i)
+		}
+		if _, err := h.parseHostedToken(nonCanonicalHostedSignature(t, signed)); err == nil {
+			t.Fatalf("non-canonical token %d was accepted", i)
+		}
 	}
 	other := hostedHandler()
 	other.cfg.Security.HostedOAuthUI.SigningKey = strings.Repeat("z", 32)
@@ -138,6 +159,85 @@ func TestHostedTokenExpiryAndTamper(t *testing.T) {
 	if _, err := h.parseHostedToken(signed); err == nil {
 		t.Fatal("expired token was accepted")
 	}
+}
+
+// tamperHostedSignature flips one decoded HS256 byte and re-encodes it.
+// Editing the final base64 character can leave the signature unchanged.
+func tamperHostedSignature(t *testing.T, token string) string {
+	t.Helper()
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("token %q is not a JWT", token)
+	}
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if err != nil || len(sig) == 0 {
+		t.Fatal(err)
+	}
+	flipped := append([]byte(nil), sig...)
+	flipped[len(flipped)-1] ^= 0x01
+	if bytes.Equal(flipped, sig) {
+		t.Fatal("flipping a signature byte left the decoded signature unchanged")
+	}
+	parts[2] = base64.RawURLEncoding.EncodeToString(flipped)
+	decoded, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || bytes.Equal(decoded, sig) {
+		t.Fatal("tampered signature decoded to the original bytes")
+	}
+	return strings.Join(parts, ".")
+}
+
+// nonCanonicalHostedSignature keeps the decoded HMAC and changes only the
+// unused bits of the final base64 character.
+func nonCanonicalHostedSignature(t *testing.T, token string) string {
+	t.Helper()
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[2] == "" {
+		t.Fatalf("token %q has no signature", token)
+	}
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	sigText := parts[2]
+	last := sigText[len(sigText)-1]
+	for i := 0; i < len(alphabet); i++ {
+		if alphabet[i] == last {
+			continue
+		}
+		candidate := sigText[:len(sigText)-1] + alphabet[i:i+1]
+		decoded, err := base64.RawURLEncoding.DecodeString(candidate)
+		if err != nil || !bytes.Equal(decoded, sig) {
+			continue
+		}
+		if base64.RawURLEncoding.EncodeToString(sig) == candidate {
+			t.Fatal("non-canonical candidate matched the canonical encoding")
+		}
+		parts[2] = candidate
+		return strings.Join(parts, ".")
+	}
+	t.Fatal("signature had no non-canonical encoding with the same decoded bytes")
+	return ""
+}
+
+// newlineHostedSignature inserts a newline that strict base64 still ignores.
+func newlineHostedSignature(t *testing.T, token string) string {
+	t.Helper()
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[2] == "" {
+		t.Fatalf("token %q has no signature", token)
+	}
+	want, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := "\n" + parts[2]
+	got, err := base64.RawURLEncoding.Strict().DecodeString(broken)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("newline-bearing signature did not decode to the original bytes")
+	}
+	parts[2] = broken
+	return strings.Join(parts, ".")
 }
 
 func TestHostedLoginThenApproveAndReplay(t *testing.T) {
