@@ -628,11 +628,8 @@ func (h *Handler) issueHostedCode(ctx context.Context, r *http.Request, flow *ho
 	if h != nil && h.hostedIssue != nil {
 		return h.hostedIssue(flow, scopes)
 	}
-	client, code, desc := h.resolveClient(ctx, flow.ClientID, flow.RedirectURI)
+	client, code, _ := h.resolveClient(ctx, flow.ClientID, flow.RedirectURI)
 	if code != "" || client == nil {
-		if desc == "" {
-			desc = "Client not found"
-		}
 		return "", errHostedRedirect
 	}
 	if !isValidRedirectURI(flow.RedirectURI, flow.AllowedRedirects) {
