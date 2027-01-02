@@ -972,6 +972,13 @@ func (c *WebController) HandleSocialCallback(w http.ResponseWriter, r *http.Requ
 	returnTo := strings.TrimSpace(params[service.EnvsyncReturnParam])
 	headless := returnTo != "" && c.social.ReturnToAllowed(returnTo)
 
+	// Hosted MCP OAuth keeps the original authorization request on Atrium.
+	// The browser goes back to the configured page with a one-time code, not a session token.
+	if flowID := strings.TrimSpace(params["hosted_oauth_flow"]); flowID != "" && c.oauthHandler != nil && c.oauthHandler.HostedEnabled() {
+		c.finishHostedSocial(w, r, flowID, id, result, err)
+		return
+	}
+
 	switch {
 	case errors.Is(err, service.ErrSocialProviderNotFound):
 		if headless {

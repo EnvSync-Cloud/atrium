@@ -272,8 +272,27 @@ func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	session := h.getSession(r)
+	hostedIn := hostedAuthInput{
+		Client:              client,
+		RedirectURI:         redirectURI,
+		Allowed:             allowed,
+		ResponseType:        responseType,
+		ResponseMode:        responseMode,
+		Scope:               scope,
+		State:               state,
+		Nonce:               nonce,
+		CodeChallenge:       codeChallenge,
+		CodeChallengeMethod: codeChallengeMethod,
+		Prompt:              prompt,
+		Resource:            resource,
+		Organization:        organization,
+		RequestedActor:      requestedActor,
+		RequestURI:          requestURI,
+		LoginHint:           loginHint,
+	}
 
-	// prompt=none: no UI allowed, must already be authenticated and consented
+	// prompt=none: no UI allowed, must already be authenticated and consented.
+	// Hosted UI is never used here. The client gets login_required or consent_required.
 	if prompt == "none" {
 		if session == nil || !session.Authenticated || session.PasswordPending {
 			sendOAuthRedirectError(w, r, redirectURI, allowed, responseType, responseMode, "login_required", "User must be authenticated", state)
@@ -305,6 +324,9 @@ func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	if prompt == "login" {
 		telemetry.Interaction("login")
 		h.clearSession(w, r)
+		if h.redirectToHostedUI(w, r, hostedIn) {
+			return
+		}
 		loginURL := "/login?" + r.URL.RawQuery
 		if loginHint != "" {
 			loginURL += "&login_hint=" + url.QueryEscape(loginHint)
@@ -316,6 +338,9 @@ func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	// Not authenticated: redirect to login
 	if session == nil || !session.Authenticated || session.PasswordPending {
 		telemetry.Interaction("login")
+		if h.redirectToHostedUI(w, r, hostedIn) {
+			return
+		}
 		loginURL := "/login?" + r.URL.RawQuery
 		if loginHint != "" {
 			loginURL += "&login_hint=" + url.QueryEscape(loginHint)
@@ -327,6 +352,9 @@ func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	// MFA check
 	if !session.MFAVerified && h.cfg.Security.MFA.Required {
 		telemetry.Interaction("mfa")
+		if h.redirectToHostedUI(w, r, hostedIn) {
+			return
+		}
 		mfaURL := "/login/mfa?" + r.URL.RawQuery
 		http.Redirect(w, r, mfaURL, http.StatusFound)
 		return
@@ -345,22 +373,34 @@ func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		if requestedActor != "" {
 			if !h.takeActorConsent(session.ID, clientID, requestedActor) {
 				telemetry.Interaction("consent")
+				if h.redirectToHostedUI(w, r, hostedIn) {
+					return
+				}
 				http.Redirect(w, r, "/consent?"+r.URL.RawQuery, http.StatusFound)
 				return
 			}
 		} else if prompt == "consent" || !h.hasConsented(session.UserID, clientID, scope) {
 			telemetry.Interaction("consent")
+			if h.redirectToHostedUI(w, r, hostedIn) {
+				return
+			}
 			http.Redirect(w, r, "/consent?"+r.URL.RawQuery, http.StatusFound)
 			return
 		}
 		if screen.Show {
 			telemetry.Interaction("organization")
+			if h.redirectToHostedUI(w, r, hostedIn) {
+				return
+			}
 			http.Redirect(w, r, "/organization?"+r.URL.RawQuery, http.StatusFound)
 			return
 		}
 	} else {
 		if screen.Show {
 			telemetry.Interaction("organization")
+			if h.redirectToHostedUI(w, r, hostedIn) {
+				return
+			}
 			http.Redirect(w, r, "/organization?"+r.URL.RawQuery, http.StatusFound)
 			return
 		}
@@ -369,11 +409,17 @@ func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		if requestedActor != "" {
 			if !h.takeActorConsent(session.ID, clientID, requestedActor) {
 				telemetry.Interaction("consent")
+				if h.redirectToHostedUI(w, r, hostedIn) {
+					return
+				}
 				http.Redirect(w, r, "/consent?"+r.URL.RawQuery, http.StatusFound)
 				return
 			}
 		} else if prompt == "consent" || !h.hasConsented(session.UserID, clientID, scope) {
 			telemetry.Interaction("consent")
+			if h.redirectToHostedUI(w, r, hostedIn) {
+				return
+			}
 			consentURL := "/consent?" + r.URL.RawQuery
 			http.Redirect(w, r, consentURL, http.StatusFound)
 			return

@@ -207,6 +207,26 @@ func Build(cfg *config.Config, db *database.DB, q queue.Queue, shared *redis.Cli
 
 	oauthHandler := oauth.NewHandler(clientRepo, userRepo, tokenRepo, authCodeRepo, deviceRepo, cibaRepo, parRepo, consentRepo, dpopSvc, mtlsSvc, jarSvc, cfg, q, oidcHandler, userSvc, sessionSvc, logoutSvc, accountSvc)
 	oauthHandler.SetCache(store)
+	oauthHandler.SetHostedMFA(func(userID string) (bool, error) {
+		enabled, err := totpSvc.IsMFAEnabled(userID)
+		if err != nil {
+			return false, err
+		}
+		if enabled {
+			return true, nil
+		}
+		// Required MFA that is not enrolled cannot be skipped from the hosted page.
+		if cfg.Security.MFA.Required {
+			return false, fmt.Errorf("mfa enrollment required")
+		}
+		return false, nil
+	}, func(userID, code string) (bool, error) {
+		enabled, err := totpSvc.IsMFAEnabled(userID)
+		if err != nil || !enabled {
+			return false, err
+		}
+		return totpSvc.VerifyLogin(userID, code)
+	})
 	oauthHandler.SetWebhooks(hooks)
 	orgs := service.NewOrgService(repository.NewOrgRepository(conn), cfg)
 	oauthHandler.SetOrgs(orgs)

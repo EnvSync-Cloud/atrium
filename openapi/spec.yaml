@@ -669,6 +669,203 @@ paths:
                 error: too_many_requests
                 error_description: "Too many registration attempts from this address. Try again later."
 
+  /oauth/hosted/context:
+    post:
+      tags: [OAuth 2.0]
+      summary: Hosted OAuth UI context
+      description: |
+        Confidential. Requires the hosted OAuth API secret. Returns the next
+        login, MFA, organization, or consent step for a signed flow token.
+        Disabled unless `security.hosted_oauth_ui.enabled` is true.
+      operationId: hostedOAuthContext
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [flow]
+              properties:
+                flow:
+                  type: string
+      responses:
+        "200":
+          description: Current step. No client secret or user password is returned.
+        "404":
+          description: Hosted UI is off, or the API secret does not match.
+  /oauth/hosted/login:
+    post:
+      tags: [OAuth 2.0]
+      summary: Hosted OAuth password login
+      description: |
+        Confidential. Checks the password with the same user service as `/login`
+        and returns a rotated flow token. The start token cannot approve consent.
+      operationId: hostedOAuthLogin
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [flow, username, password]
+              properties:
+                flow:
+                  type: string
+                username:
+                  type: string
+                password:
+                  type: string
+                  format: password
+      responses:
+        "200":
+          description: Rotated flow token and the next step.
+        "401":
+          description: The password was rejected.
+  /oauth/hosted/mfa:
+    post:
+      tags: [OAuth 2.0]
+      summary: Hosted OAuth TOTP check
+      operationId: hostedOAuthMfa
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [flow, code]
+              properties:
+                flow:
+                  type: string
+                code:
+                  type: string
+      responses:
+        "200":
+          description: User-phase flow token.
+        "401":
+          description: The authenticator code was rejected.
+  /oauth/hosted/organization:
+    post:
+      tags: [OAuth 2.0]
+      summary: Hosted OAuth organization choice
+      description: |
+        Stores an organization the user belongs to on the original authorization
+        request, or denies the request. A caller-supplied redirect URI is ignored.
+      operationId: hostedOAuthOrganization
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [flow]
+              properties:
+                flow:
+                  type: string
+                organization:
+                  type: string
+                decision:
+                  type: string
+                  enum: [continue, deny]
+      responses:
+        "200":
+          description: Next step, or the client's redirect with access_denied.
+  /oauth/hosted/consent:
+    post:
+      tags: [OAuth 2.0]
+      summary: Hosted OAuth approve or deny
+      description: |
+        Consumes the flow token. Approve issues the authorization code through
+        the same redirect URI stored at `/oauth/authorize`. Deny redirects with
+        `error=access_denied` and the original `state`. The body `redirect_uri`
+        is ignored.
+      operationId: hostedOAuthConsent
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [flow, decision]
+              properties:
+                flow:
+                  type: string
+                decision:
+                  type: string
+                  enum: [approve, deny]
+                scopes:
+                  type: array
+                  items:
+                    type: string
+                organization:
+                  type: string
+      responses:
+        "200":
+          description: Redirect URL for the MCP client.
+        "400":
+          description: The flow expired, was replayed, or the scope was rejected.
+  /oauth/hosted/social/exchange:
+    post:
+      tags: [OAuth 2.0]
+      summary: Exchange a hosted social one-time code
+      description: |
+        Turns the one-time code from the social callback into a rotated flow
+        token. The code is single-use and does not grant consent by itself.
+      operationId: hostedOAuthSocialExchange
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [flow, code]
+              properties:
+                flow:
+                  type: string
+                code:
+                  type: string
+      responses:
+        "200":
+          description: Rotated flow token and the next step.
+        "400":
+          description: The social code is missing, used, or expired.
+  /oauth/hosted/social/{provider}:
+    get:
+      tags: [OAuth 2.0]
+      summary: Start hosted social login
+      description: |
+        Browser redirect. Validates the start-phase flow token and begins the
+        upstream provider login. The return URL is the configured hosted page.
+        A caller-supplied return URL is ignored.
+      operationId: hostedOAuthSocialStart
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [google, github]
+        - name: flow
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "302":
+          description: Redirect to the identity provider, or back to the hosted page on error.
+        "404":
+          description: Hosted UI is off.
   /oauth/authorize:
     get:
       tags: [OAuth 2.0]
