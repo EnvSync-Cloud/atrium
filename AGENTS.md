@@ -60,7 +60,7 @@ Key package boundaries:
 **Web Pages:**
 - `/login` - Login form
 - `/register` - Registration form. `security.disable_registration` returns 403 for this page, `POST /register`, and `POST /api/account/register`. Management `POST /api/users` still creates users.
-- `/login/social/{id}` - Social login. Providers live in `social.providers`. `security.disable_social_registration` blocks creating an account from that callback.
+- `/login/social/{id}` - Social login. Providers live in `social.providers`. `security.disable_social_registration` blocks creating an account from that callback. `social.return_allowlist` opts those starts into a headless ticket redirect. Optional `social.hosted_auth_url` (itself on that list) is the error and MFA-cancel destination when state is missing. It is empty by default. Success still requires a valid unused state.
 - `/consent` - OIDC consent screen
 - `/organization` - Organization selector. Shown when a signed-in user belongs to more than one organization and the client is not bound to one organization and the request did not name one.
 - `/mfa/enroll` - TOTP enrollment with QR code
@@ -96,6 +96,7 @@ The `E2E` GitHub check runs `cd e2e && npm test` on every pull request. Docker m
 - **Config defaults**: Server binds `0.0.0.0:8080`, SQLite at `./atrium.db`
 - **MFA**: TOTP with QR code rendering (PNG for web, ASCII for CLI)
 - **Management API**: `/api` and `/ciba` require a client-credentials access token with scope `management`. `atrium-cli init` writes `management.client_id` and `management.client_secret`. Startup inserts that client when it is missing. The CLI and `atrium-mobile` send the bearer token (`--client-id`, `--client-secret`, or `management.*` in `--config`).
+- **Operator console**: `dashboard.enabled` serves `/dashboard`. Sign-in is the management client id and secret. The React app in `frontend/` is built into `internal/dashboard/dist` and embedded with `go build -tags embed`. `PUT /dashboard/api/config` writes the config file. A restart applies it. Docker sets `ATRIUM_IN_DOCKER=1` and `restart: unless-stopped` so the console can stop the process and have the container come back. The config mount is read-write.
 - **CIAM**: `/api/me` uses the user access token. Public reset and registration live under `/api/account`. SMTP is `smtp` in config and stays off until `enabled` is true.
 - **Sessions**: Browser sessions are SQLite rows. Cookie lifetime is `security.session_lifetime` (default 8h). `/device` approval uses that session. `/oauth/logout` sends OIDC back-channel logout tokens.
 - **Refresh tokens**: Rotation keeps `family_id`. Reuse revokes that family. List APIs return a public id and omit the secret.
@@ -114,7 +115,7 @@ The `E2E` GitHub check runs `cd e2e && npm test` on every pull request. Docker m
 |------|----------|--------|
 | Authorization Code + PKCE | `/oauth/authorize` + `/oauth/token` | Working |
 | Client Credentials | `/oauth/token` | Working |
-| Device Code | `/oauth/device` + `/oauth/token` | Working |
+| Device Code | `/oauth/device` + `/oauth/token` | Working. `device.verification_uri` defaults to `{issuer}/device`. Management `POST /api/devices/approve` still binds a pending grant by `user_code` + `user_id`. Hosted UI uses `POST /api/devices/lookup`, `POST /api/devices/consent/approve`, and `POST /api/devices/deny`. |
 | CIBA (Poll mode) | `/oauth/bc-authorize` + `/oauth/token` | Working |
 | PAR | `/oauth/par` | Working |
 | Token Introspection | `/oauth/introspect` | Working. Confidential clients only. A client sees its own tokens, tokens whose `resource` is that client, or any token when it is the global management client. |

@@ -94,9 +94,13 @@ func openPostgres(dsn string) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
-	conn.SetMaxOpenConns(10)
-	conn.SetMaxIdleConns(5)
+	// database/sql is the pool. pgx is the driver under it (stdlib), not a
+	// second pgxpool. Stacking pgxpool here would open two pools per process.
+	maxOpen, maxIdle := postgresPoolLimits()
+	conn.SetMaxOpenConns(maxOpen)
+	conn.SetMaxIdleConns(maxIdle)
 	conn.SetConnMaxLifetime(30 * time.Minute)
+	conn.SetConnMaxIdleTime(5 * time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := conn.PingContext(ctx); err != nil {
@@ -242,6 +246,7 @@ func (db *DB) Migrate() error {
 			client_id TEXT NOT NULL,
 			request_params TEXT NOT NULL,
 			expires_at DATETIME NOT NULL,
+			used INTEGER NOT NULL DEFAULT 0,
 			FOREIGN KEY (client_id) REFERENCES clients(id)
 		)`,
 		`CREATE TABLE IF NOT EXISTS ciba_requests (
@@ -336,6 +341,39 @@ func (db *DB) Migrate() error {
 			created_at TEXT NOT NULL,
 			PRIMARY KEY (provider, subject)
 		)`,
+		// Single-use tickets handed back to a consumer app's allowlisted return
+		// URL. Consumer apps exchange them at POST /login/social/ticket/exchange.
+		`CREATE TABLE IF NOT EXISTS social_tickets (
+			ticket TEXT PRIMARY KEY,
+			provider TEXT NOT NULL,
+			user_id TEXT NULL,
+			subject TEXT NULL,
+			email TEXT NULL,
+			email_verified INTEGER NOT NULL DEFAULT 0,
+			given_name TEXT NULL,
+			family_name TEXT NULL,
+			error_code TEXT NULL,
+			return_to TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			used INTEGER NOT NULL DEFAULT 0
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_social_tickets_expires ON social_tickets(expires_at)`,
+		// Headless social return waits here while the browser finishes local MFA.
+		// The row is deleted when the handoff ticket is issued.
+		`CREATE TABLE IF NOT EXISTS social_mfa_pending (
+			session_id TEXT PRIMARY KEY,
+			provider TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			return_to TEXT NOT NULL,
+			params_json TEXT NOT NULL,
+			subject TEXT,
+			email TEXT,
+			email_verified INTEGER NOT NULL DEFAULT 0,
+			given_name TEXT,
+			family_name TEXT,
+			expires_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS audit_logs (
 			id TEXT PRIMARY KEY,
 			actor_type TEXT NOT NULL,
@@ -386,7 +424,9 @@ func (db *DB) Migrate() error {
 			description TEXT,
 			resource_server TEXT,
 			is_default INTEGER DEFAULT 0,
-			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			label TEXT,
+			optional INTEGER NOT NULL DEFAULT 0
 		)`,
 
 		// Resource servers (RFC 8707)
@@ -395,7 +435,8 @@ func (db *DB) Migrate() error {
 			slug TEXT NOT NULL UNIQUE,
 			name TEXT NOT NULL,
 			logo_url TEXT NOT NULL DEFAULT '',
-			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			deleted_at DATETIME
 		)`,
 		`CREATE TABLE IF NOT EXISTS organization_domains (
 			domain TEXT PRIMARY KEY,
@@ -421,6 +462,33 @@ func (db *DB) Migrate() error {
 			description TEXT,
 			scopes TEXT,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS roles (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			description TEXT NOT NULL DEFAULT '',
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS role_scopes (
+			role_id TEXT NOT NULL,
+			resource_uri TEXT NOT NULL,
+			scope TEXT NOT NULL,
+			PRIMARY KEY (role_id, resource_uri, scope)
+		)`,
+		`CREATE TABLE IF NOT EXISTS user_roles (
+			user_id TEXT NOT NULL,
+			role_id TEXT NOT NULL,
+			org_id TEXT NOT NULL DEFAULT '',
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, role_id, org_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS user_scopes (
+			user_id TEXT NOT NULL,
+			resource_uri TEXT NOT NULL,
+			scope TEXT NOT NULL,
+			org_id TEXT NOT NULL DEFAULT '',
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, resource_uri, scope, org_id)
 		)`,
 		`CREATE TABLE IF NOT EXISTS push_registration_tokens (
 			jti TEXT PRIMARY KEY,
@@ -452,6 +520,46 @@ func (db *DB) Migrate() error {
 			binding_message TEXT,
 			status TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS client_signing_keys (
+			client_id TEXT NOT NULL,
+			kid TEXT PRIMARY KEY,
+			alg TEXT NOT NULL,
+			status TEXT NOT NULL,
+			private_pem TEXT NOT NULL,
+			public_jwk TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			retire_at TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_client_signing_keys_client ON client_signing_keys(client_id)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_client_signing_keys_active ON client_signing_keys(client_id) WHERE status = 'active'`,
+		`CREATE TABLE IF NOT EXISTS webauthn_credentials (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			credential_id TEXT NOT NULL UNIQUE,
+			public_key TEXT NOT NULL,
+			sign_count BIGINT NOT NULL DEFAULT 0,
+			transports TEXT NOT NULL DEFAULT '',
+			aaguid TEXT NOT NULL DEFAULT '',
+			backup_eligible INTEGER NOT NULL DEFAULT 0,
+			backup_state INTEGER NOT NULL DEFAULT 0,
+			clone_warning INTEGER NOT NULL DEFAULT 0,
+			friendly_name TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL,
+			last_used_at DATETIME,
+			FOREIGN KEY (user_id) REFERENCES users(id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user ON webauthn_credentials(user_id)`,
+		`CREATE TABLE IF NOT EXISTS webauthn_challenges (
+			id TEXT PRIMARY KEY,
+			user_id TEXT,
+			purpose TEXT NOT NULL,
+			challenge TEXT NOT NULL,
+			session_json TEXT NOT NULL,
+			used INTEGER NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL,
+			expires_at DATETIME NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires ON webauthn_challenges(expires_at)`,
 	}
 
 	for _, migration := range migrations {
@@ -486,6 +594,7 @@ func (db *DB) Migrate() error {
 		`ALTER TABLE authorization_codes ADD COLUMN session_id TEXT`,
 		`ALTER TABLE authorization_codes ADD COLUMN auth_time DATETIME`,
 		`ALTER TABLE users ADD COLUMN attributes TEXT NOT NULL DEFAULT '{}'`,
+		`ALTER TABLE users ADD COLUMN user_metadata TEXT NOT NULL DEFAULT '{}'`,
 		`ALTER TABLE clients ADD COLUMN registration_source TEXT NOT NULL DEFAULT 'management'`,
 		`ALTER TABLE clients ADD COLUMN dcr_enabled INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE clients ADD COLUMN cimd_enabled INTEGER NOT NULL DEFAULT 0`,
@@ -508,11 +617,24 @@ func (db *DB) Migrate() error {
 		`ALTER TABLE authorization_codes ADD COLUMN org_id TEXT`,
 		`ALTER TABLE authorization_codes ADD COLUMN requested_actor TEXT`,
 		`ALTER TABLE organizations ADD COLUMN logo_url TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE organizations ADD COLUMN deleted_at DATETIME`,
 		`ALTER TABLE push_devices ADD COLUMN previous_jwk TEXT`,
 		`ALTER TABLE push_devices ADD COLUMN previous_jkt TEXT`,
 		`ALTER TABLE push_devices ADD COLUMN grace_until TEXT`,
 		`ALTER TABLE push_devices ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE push_auth_requests ADD COLUMN delivery_mode TEXT`,
+		`ALTER TABLE pushed_auth_requests ADD COLUMN used INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN migration_pending INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE clients ADD COLUMN skip_consent INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE clients ADD COLUMN optional_scopes TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE scopes ADD COLUMN label TEXT`,
+		`ALTER TABLE scopes ADD COLUMN optional INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE sessions ADD COLUMN migration_password INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE access_tokens ADD COLUMN id TEXT`,
+		`ALTER TABLE clients ADD COLUMN logo_uri TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE clients ADD COLUMN client_uri TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE clients ADD COLUMN tos_uri TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE clients ADD COLUMN policy_uri TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, alter := range alters {
 		if _, err := db.Exec(alter); err != nil && db.driver == "postgres" && !isDuplicateColumn(err) {
@@ -526,7 +648,63 @@ func (db *DB) Migrate() error {
 	if err := db.backfillRefreshIDs(); err != nil {
 		return err
 	}
-	return db.ensureUniqueEmails()
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_access_tokens_id ON access_tokens(id)`); err != nil {
+		return fmt.Errorf("access token ids: %w", err)
+	}
+	if err := db.hashStoredCredentials(); err != nil {
+		return err
+	}
+	if err := db.ensureUniqueEmails(); err != nil {
+		return err
+	}
+	return db.ensureHotPathIndexes()
+}
+
+// postgresPoolLimits picks a small pool that can absorb concurrent token
+// and userinfo queries without holding idle connections for the whole
+// process lifetime. The floor stays above the old fixed size of 10. The
+// cap stays low so a laptop running the test suite does not exhaust a
+// shared Postgres max_connections when several packages open databases.
+func postgresPoolLimits() (maxOpen, maxIdle int) {
+	maxOpen = runtime.GOMAXPROCS(0) * 4
+	if maxOpen < 16 {
+		maxOpen = 16
+	}
+	if maxOpen > 32 {
+		maxOpen = 32
+	}
+	maxIdle = maxOpen / 2
+	return maxOpen, maxIdle
+}
+
+// ensureHotPathIndexes creates lookup indexes that the initial tables did
+// not ship with. Columns added by ALTER TABLE are indexed here, after those
+// alters, so a fresh database and an upgraded one both get them.
+func (db *DB) ensureHotPathIndexes() error {
+	indexes := []string{
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_id ON refresh_tokens(id)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_access ON refresh_tokens(access_token)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens(family_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_org_user ON refresh_tokens(org_id, user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_access_tokens_org_user ON access_tokens(org_id, user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_authorization_codes_user ON authorization_codes(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_authorization_codes_org_user ON authorization_codes(org_id, user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_org_memberships_user ON org_memberships(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_organization_domains_org ON organization_domains(org_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_device_codes_user_code ON device_codes(user_code)`,
+		`CREATE INDEX IF NOT EXISTS idx_device_codes_user ON device_codes(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_user_active ON sessions(user_id) WHERE revoked = 0`,
+		`CREATE INDEX IF NOT EXISTS idx_user_roles_org ON user_roles(org_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_scopes_org ON user_scopes(org_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_pairwise_subjects_user ON pairwise_subjects(user_id)`,
+	}
+	for _, stmt := range indexes {
+		if _, err := db.Exec(stmt); err != nil {
+			return fmt.Errorf("hot path indexes: %w", err)
+		}
+	}
+	return nil
 }
 
 func (db *DB) ensureUniqueEmails() error {

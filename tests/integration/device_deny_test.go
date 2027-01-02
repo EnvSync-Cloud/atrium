@@ -16,18 +16,7 @@ func TestDeviceDenyThenPoll(t *testing.T) {
 	token := managementAccessToken(t, ts.URL)
 	createUser(t, ts.URL, token)
 
-	reg, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"TV","redirect_uris":["https://example.com/cb"],"grant_types":["urn:ietf:params:oauth:grant-type:device_code"],"scope":"openid","token_endpoint_auth_method":"client_secret_basic"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var client struct {
-		ID     string `json:"client_id"`
-		Secret string `json:"client_secret"`
-	}
-	if err := json.NewDecoder(reg.Body).Decode(&client); err != nil {
-		t.Fatal(err)
-	}
-	_ = reg.Body.Close()
+	client := registerClient(t, ts.URL, `{"client_name":"TV","redirect_uris":["https://example.com/cb"],"grant_types":["urn:ietf:params:oauth:grant-type:device_code"],"scope":"openid","token_endpoint_auth_method":"client_secret_basic"}`)
 
 	devReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/oauth/device", strings.NewReader("scope=openid"))
 	devReq.SetBasicAuth(client.ID, client.Secret)

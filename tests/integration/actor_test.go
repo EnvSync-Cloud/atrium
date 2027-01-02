@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -29,26 +30,27 @@ func TestActorDelegation(t *testing.T) {
 	}
 	challenge := crypto.GenerateCodeChallenge(verifier)
 
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	missingPKCE := actorAuthorizeQuery(app.ID, actor.ID, "", "")
-	missing, err := http.Get(ts.URL + "/oauth/authorize?" + missingPKCE)
+	missing, err := noFollow.Get(ts.URL + "/oauth/authorize?" + missingPKCE)
 	if err != nil {
 		t.Fatal(err)
 	}
 	missingBody, _ := io.ReadAll(missing.Body)
 	_ = missing.Body.Close()
-	if missing.StatusCode != http.StatusBadRequest || !strings.Contains(string(missingBody), "S256") {
-		t.Fatalf("missing pkce %d %s", missing.StatusCode, missingBody)
+	if missing.StatusCode != http.StatusFound || !strings.Contains(missing.Header.Get("Location"), "S256") {
+		t.Fatalf("missing pkce %d %s %s", missing.StatusCode, missing.Header.Get("Location"), missingBody)
 	}
 
 	unknown := actorAuthorizeQuery(app.ID, "not-an-actor", challenge, "S256")
-	unknownResp, err := http.Get(ts.URL + "/oauth/authorize?" + unknown)
+	unknownResp, err := noFollow.Get(ts.URL + "/oauth/authorize?" + unknown)
 	if err != nil {
 		t.Fatal(err)
 	}
 	unknownBody, _ := io.ReadAll(unknownResp.Body)
 	_ = unknownResp.Body.Close()
-	if unknownResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(unknownBody), "not recognized") {
-		t.Fatalf("unknown actor %d %s", unknownResp.StatusCode, unknownBody)
+	if unknownResp.StatusCode != http.StatusFound || !strings.Contains(unknownResp.Header.Get("Location"), "not+recognized") {
+		t.Fatalf("unknown actor %d %s %s", unknownResp.StatusCode, unknownResp.Header.Get("Location"), unknownBody)
 	}
 
 	jar, _ := cookiejar.New(nil)
@@ -201,21 +203,77 @@ type registeredClient struct {
 
 func registerClient(t *testing.T, base, body string) registeredClient {
 	t.Helper()
-	resp, err := http.Post(base+"/oauth/register", "application/json", strings.NewReader(body))
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(body), &raw); err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{}
+	if name, _ := raw["client_name"].(string); name != "" {
+		payload["name"] = name
+	} else if name, _ := raw["name"].(string); name != "" {
+		payload["name"] = name
+	}
+	if uris, ok := raw["redirect_uris"]; ok {
+		payload["redirect_uris"] = uris
+	}
+	if grants, ok := raw["grant_types"]; ok {
+		payload["grant_types"] = grants
+	} else {
+		payload["grant_types"] = []string{"authorization_code"}
+	}
+	if scope, ok := raw["scope"].(string); ok && strings.TrimSpace(scope) != "" {
+		payload["scopes"] = strings.Fields(scope)
+	}
+	if scopes, ok := raw["scopes"]; ok {
+		payload["scopes"] = scopes
+	}
+	for _, key := range []string{
+		"token_endpoint_auth_method",
+		"dpop_bound_access_tokens",
+		"require_pushed_authorization_requests",
+		"backchannel_token_delivery_mode",
+		"backchannel_client_notification_endpoint",
+		"backchannel_authentication_request_signing_alg",
+		"backchannel_logout_uri",
+		"backchannel_logout_session_required",
+		"post_logout_redirect_uris",
+		"jwks",
+		"skip_consent",
+		"subject_type",
+		"sector_identifier_uri",
+	} {
+		if value, ok := raw[key]; ok {
+			payload[key] = value
+		}
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, base+"/api/clients", bytes.NewReader(encoded))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+managementAccessToken(t, base))
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	var client struct {
-		ID     string `json:"client_id"`
-		Secret string `json:"client_secret"`
-	}
-	raw, _ := io.ReadAll(resp.Body)
+	saved, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("register %d %s", resp.StatusCode, raw)
+		t.Fatalf("register %d %s", resp.StatusCode, saved)
 	}
-	if err := json.Unmarshal(raw, &client); err != nil {
+	var client struct {
+		ID     string `json:"id"`
+		Secret string `json:"secret"`
+	}
+	if err := json.Unmarshal(saved, &client); err != nil {
 		t.Fatal(err)
+	}
+	if client.ID == "" {
+		t.Fatalf("register response %s", saved)
 	}
 	return registeredClient{ID: client.ID, Secret: client.Secret}
 }

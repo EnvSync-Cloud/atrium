@@ -102,13 +102,17 @@ func TestDynamicRegistrationStripsManagementScope(t *testing.T) {
 	ts, cleanup := setupTestServer(t)
 	defer cleanup()
 
-	resp, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"Nope","redirect_uris":["https://example.com/cb"],"grant_types":["client_credentials"],"scope":"management openid"}`))
+	resp, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"Nope","redirect_uris":["http://127.0.0.1/cb"],"grant_types":["client_credentials"],"scope":"management openid","token_endpoint_auth_method":"none"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	rawBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register %d %s", resp.StatusCode, rawBody)
+	}
 	var body map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(rawBody, &body); err != nil {
 		t.Fatal(err)
 	}
 	scope, _ := body["scope"].(string)
@@ -136,18 +140,7 @@ func TestDeviceApprovalUsesSession(t *testing.T) {
 	token := managementAccessToken(t, ts.URL)
 
 	createUser(t, ts.URL, token)
-	reg, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"TV","redirect_uris":["https://example.com/cb"],"grant_types":["urn:ietf:params:oauth:grant-type:device_code"],"scope":"openid profile","token_endpoint_auth_method":"client_secret_basic"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var client struct {
-		ID     string `json:"client_id"`
-		Secret string `json:"client_secret"`
-	}
-	if err := json.NewDecoder(reg.Body).Decode(&client); err != nil {
-		t.Fatal(err)
-	}
-	_ = reg.Body.Close()
+	client := registerClient(t, ts.URL, `{"client_name":"TV","redirect_uris":["https://example.com/cb"],"grant_types":["urn:ietf:params:oauth:grant-type:device_code"],"scope":"openid profile","token_endpoint_auth_method":"client_secret_basic"}`)
 
 	devReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/oauth/device", strings.NewReader("scope=openid"))
 	devReq.SetBasicAuth(client.ID, client.Secret)
@@ -245,16 +238,7 @@ func TestRefreshFamilyReuse(t *testing.T) {
 	token := managementAccessToken(t, ts.URL)
 	createUser(t, ts.URL, token)
 
-	reg, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"App","redirect_uris":["https://example.com/cb"],"grant_types":["password","refresh_token"]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var client struct {
-		ID     string `json:"client_id"`
-		Secret string `json:"client_secret"`
-	}
-	_ = json.NewDecoder(reg.Body).Decode(&client)
-	_ = reg.Body.Close()
+	client := registerClient(t, ts.URL, `{"client_name":"App","redirect_uris":["https://example.com/cb"],"grant_types":["password","refresh_token"]}`)
 
 	first := passwordToken(t, ts.URL, client.ID, client.Secret, "correct horse")
 	second := passwordToken(t, ts.URL, client.ID, client.Secret, "correct horse")
@@ -311,16 +295,7 @@ func TestBackChannelLogout(t *testing.T) {
 	createUser(t, ts.URL, token)
 
 	body := `{"client_name":"RP","redirect_uris":["https://example.com/cb"],"grant_types":["urn:ietf:params:oauth:grant-type:device_code"],"scope":"openid","backchannel_logout_uri":"` + rp.URL + `","post_logout_redirect_uris":["https://example.com/done"]}`
-	reg, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var client struct {
-		ID     string `json:"client_id"`
-		Secret string `json:"client_secret"`
-	}
-	_ = json.NewDecoder(reg.Body).Decode(&client)
-	_ = reg.Body.Close()
+	client := registerClient(t, ts.URL, body)
 
 	devReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/oauth/device", strings.NewReader("scope=openid"))
 	devReq.SetBasicAuth(client.ID, client.Secret)
@@ -465,18 +440,7 @@ func TestLoginAnalyticsEndpoint(t *testing.T) {
 	defer cleanup()
 	token := managementAccessToken(t, ts.URL)
 	createUser(t, ts.URL, token)
-	reg, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"Analytics","redirect_uris":["https://example.com/cb"],"grant_types":["password"]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var client struct {
-		ID     string `json:"client_id"`
-		Secret string `json:"client_secret"`
-	}
-	if err := json.NewDecoder(reg.Body).Decode(&client); err != nil {
-		t.Fatal(err)
-	}
-	_ = reg.Body.Close()
+	client := registerClient(t, ts.URL, `{"client_name":"Analytics","redirect_uris":["https://example.com/cb"],"grant_types":["password"]}`)
 	bad := url.Values{}
 	bad.Set("grant_type", "password")
 	bad.Set("username", "ada")

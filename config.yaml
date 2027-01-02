@@ -41,11 +41,13 @@ security:
   ciba_request_lifetime: 120s
   request_uri_lifetime: 60s
   login_identifier: username
-  require_pkce: false
-  allow_plain_pkce: true
+  require_pkce: true
+  allow_plain_pkce: false
   issuer: "https://localhost:8443"
   hash_algo: "internal/hashalgo/algo.go"
-  access_token_format: "opaque"
+  data_key: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+  access_token_format: "jwt"
+  oob_helper: true
   session_lifetime: 8h
   reset_token_lifetime: 30m
   trusted_proxies: []
@@ -71,11 +73,17 @@ security:
     issuer: "Atrium"
     digits: 6
     period: 30
+  webauthn:
+    enabled: true
+    rp_id: ""
+    rp_display_name: ""
+    origins: []
+    challenge_ttl: 5m
   mtls:
     enabled: true
     cert_binding: true # Bind tokens to client certs
-    bind_refresh_token: false
-    require_for_token: false # Require mTLS for token endpoint
+    bind_refresh_token: true
+    require_for_token: false # Leave false so this app can use DPoP without a client cert
   dpop:
     enabled: true
     proof_lifetime: 300 # 5 minutes
@@ -98,6 +106,9 @@ smtp:
 
 social:
   providers: []
+  # return_allowlist: []
+  # hosted_auth_url must be one of those URLs. Leave it unset for self-hosting.
+  # hosted_auth_url: ""
 
 branding:
   product_name: "Atrium"
@@ -122,7 +133,18 @@ branding:
 
 registration:
   dcr_enabled: true
-  cimd_enabled: false
+  cimd_enabled: true
+  dcr_redirect_allowlist: []
+  dcr_rate_limit_max: 10
+  dcr_rate_limit_window_ms: 60000
+
+push:
+  enabled: true
+  ping_enabled: true
+  push_enabled: true
+
+aauth:
+  enabled: true
 
 redis:
   addr: ""

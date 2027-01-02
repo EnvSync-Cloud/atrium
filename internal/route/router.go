@@ -15,6 +15,7 @@ import (
 
 	"github.com/bravo68web/atrium/internal/aauth"
 	"github.com/bravo68web/atrium/internal/auth"
+	"github.com/bravo68web/atrium/internal/branding"
 	"github.com/bravo68web/atrium/internal/controller"
 	"github.com/bravo68web/atrium/internal/handlers/oauth"
 	"github.com/bravo68web/atrium/internal/oidc"
@@ -93,7 +94,7 @@ func (r *Router) setupMiddleware() {
 	r.mux.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   []string{"*"},
 		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "DPoP"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "DPoP", "DPoP-Bind"},
 		ExposedHeaders:   []string{"Link"},
 		AllowCredentials: true,
 		MaxAge:           300,
@@ -116,6 +117,8 @@ func (r *Router) securityHeaders(next http.Handler) http.Handler {
 }
 
 func (r *Router) setupRoutes() {
+	r.mux.Get("/favicon.ico", branding.ServeDefaultFavicon)
+	r.mux.Get("/favicon.png", branding.ServeDefaultFavicon)
 	r.mux.Get("/health", func(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status": "ok",
@@ -136,7 +139,15 @@ func (r *Router) setupRoutes() {
 	r.mux.Route("/oauth", func(r2 chi.Router) {
 		r2.Get("/authorize", r.oauthHandler.HandleAuthorize)
 		r2.Post("/authorize", r.oauthHandler.HandleAuthorize)
+		r2.Post("/hosted/context", r.oauthHandler.HandleHostedContext)
+		r2.Post("/hosted/login", r.oauthHandler.HandleHostedLogin)
+		r2.Post("/hosted/mfa", r.oauthHandler.HandleHostedMFA)
+		r2.Post("/hosted/organization", r.oauthHandler.HandleHostedOrganization)
+		r2.Post("/hosted/consent", r.oauthHandler.HandleHostedConsent)
+		r2.Post("/hosted/social/exchange", r.oauthHandler.HandleHostedSocialExchange)
+		r2.Get("/hosted/social/{provider}", r.webCtrl.HandleHostedSocialStart)
 		r2.Post("/token", r.oauthHandler.HandleToken)
+		r2.Post("/password-code", r.oauthHandler.HandlePasswordCode)
 		r2.Post("/revoke", r.oauthHandler.HandleRevoke)
 		r2.Post("/introspect", r.oauthHandler.HandleIntrospect)
 		r2.Post("/register", r.oauthHandler.HandleRegister)
@@ -144,6 +155,7 @@ func (r *Router) setupRoutes() {
 		r2.Post("/par", r.oauthHandler.HandlePAR)
 		r2.Post("/bc-authorize", r.oauthHandler.HandleBCAuthorize)
 		r2.Get("/oob", r.oauthHandler.HandleOOBHelper)
+		r2.Get("/client-logo", r.webCtrl.HandleClientLogo)
 	})
 
 	r.mux.Route("/device", func(r2 chi.Router) {
@@ -196,10 +208,29 @@ func (r *Router) setupRoutes() {
 	r.mux.Get("/branding/assets/{name}", r.webCtrl.ServeBrandAsset)
 	r.mux.Get("/login/social/{provider}/callback", r.webCtrl.HandleSocialCallback)
 	r.mux.Get("/login/social/{provider}", r.webCtrl.HandleSocialStart)
+	// Headless ticket exchange — consumer apps (landing auth card) call this to
+	// trade the opaque code they received on `return_to` for the verified
+	// profile. POST so the ticket never lives in a URL or Referer header.
+	r.mux.Post("/login/social/ticket/exchange", r.webCtrl.HandleSocialTicketExchange)
 
 	r.mux.Route("/login", func(r2 chi.Router) {
 		r2.Get("/", r.webCtrl.HandleLoginPage)
 		r2.Post("/", r.webCtrl.HandleLogin)
+		r2.Post("/passkey/begin", r.webCtrl.HandlePasskeyLoginBegin)
+		r2.Post("/passkey/finish", r.webCtrl.HandlePasskeyLoginFinish)
+	})
+	r.mux.Get("/login/link", r.webCtrl.HandleLoginLink)
+	r.mux.Route("/login/otp", func(r2 chi.Router) {
+		r2.Get("/", r.webCtrl.HandleLoginOTPPage)
+		r2.Post("/", r.webCtrl.HandleLoginOTP)
+		r2.Post("/resend", r.webCtrl.HandleLoginOTPResend)
+	})
+	r.mux.Route("/login/migrate", func(r2 chi.Router) {
+		r2.Get("/", r.webCtrl.HandleMigrateOTPPage)
+		r2.Post("/", r.webCtrl.HandleMigrateOTP)
+		r2.Post("/resend", r.webCtrl.HandleMigrateResend)
+		r2.Get("/password", r.webCtrl.HandleMigratePasswordPage)
+		r2.Post("/password", r.webCtrl.HandleMigratePassword)
 	})
 
 	r.mux.Route("/login/mfa", func(r2 chi.Router) {
@@ -214,6 +245,7 @@ func (r *Router) setupRoutes() {
 	r.mux.Route("/consent", func(r2 chi.Router) {
 		r2.Get("/", r.webCtrl.HandleConsentPage)
 		r2.Post("/", r.webCtrl.HandleConsent)
+		r2.Get("/logo", r.webCtrl.HandleClientLogo)
 	})
 
 	MountBrowserExtras(r.mux, r.accountCtrl, r.oauthHandler)
@@ -259,6 +291,9 @@ func mountManagement(mgmt chi.Router, r *Router) {
 		r3.Get("/{clientID}", r.managementCtrl.HandleGetClient)
 		r3.Put("/{clientID}", r.managementCtrl.HandleUpdateClient)
 		r3.Delete("/{clientID}", r.managementCtrl.HandleDeleteClient)
+		r3.Post("/{clientID}/secret", r.managementCtrl.HandleResetClientSecret)
+		r3.Post("/{clientID}/keys", r.managementCtrl.HandleCreateClientKey)
+		r3.Post("/{clientID}/keys/rotate", r.managementCtrl.HandleRotateClientKey)
 	})
 
 	mgmt.Route("/users", func(r3 chi.Router) {
@@ -271,11 +306,12 @@ func mountManagement(mgmt chi.Router, r *Router) {
 		r3.Get("/{userID}/mfa/status", r.managementCtrl.HandleMFAStatus)
 		r3.Post("/{userID}/mfa/disable", r.managementCtrl.HandleMFADisable)
 		r3.Get("/{userID}", r.managementCtrl.HandleGetUser)
+		r3.Delete("/{userID}", r.managementCtrl.HandleDeleteUser)
 	})
 
 	mgmt.Route("/tokens", func(r3 chi.Router) {
 		r3.Get("/", r.managementCtrl.HandleListTokens)
-		r3.Post("/{token}/revoke", r.managementCtrl.HandleRevokeToken)
+		r3.Post("/{id}/revoke", r.managementCtrl.HandleRevokeToken)
 	})
 
 	mgmt.Route("/ciba", func(r3 chi.Router) {
@@ -283,6 +319,11 @@ func mountManagement(mgmt chi.Router, r *Router) {
 		r3.Post("/{authReqID}/approve", r.oauthHandler.HandleCIBAApprove)
 		r3.Post("/{authReqID}/deny", r.oauthHandler.HandleCIBADeny)
 	})
+
+	mgmt.Post("/devices/approve", r.oauthHandler.HandleDeviceApprove)
+	mgmt.Post("/devices/lookup", r.oauthHandler.HandleDeviceLookup)
+	mgmt.Post("/devices/consent/approve", r.oauthHandler.HandleDeviceConsentApprove)
+	mgmt.Post("/devices/deny", r.oauthHandler.HandleDeviceDeny)
 
 	mgmt.Route("/scopes", func(r3 chi.Router) {
 		r3.Get("/", r.managementCtrl.HandleListScopes)
@@ -298,6 +339,15 @@ func mountManagement(mgmt chi.Router, r *Router) {
 		r3.Put("/{uri}", r.managementCtrl.HandleUpdateResource)
 		r3.Delete("/{uri}", r.managementCtrl.HandleDeleteResource)
 		r3.Get("/{uri}/scopes", r.managementCtrl.HandleListResourceScopes)
+	})
+
+	mgmt.Route("/roles", func(r3 chi.Router) {
+		r3.Get("/", r.managementCtrl.HandleListRoles)
+		r3.Post("/", r.managementCtrl.HandleCreateRole)
+		r3.Get("/{roleID}", r.managementCtrl.HandleGetRole)
+		r3.Patch("/{roleID}", r.managementCtrl.HandlePatchRole)
+		r3.Delete("/{roleID}", r.managementCtrl.HandleDeleteRole)
+		r3.Put("/{roleID}/scopes", r.managementCtrl.HandleSetRoleScopes)
 	})
 
 	mgmt.Route("/consents", func(r3 chi.Router) {

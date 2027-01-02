@@ -5,16 +5,27 @@
     {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
     <form method="POST" action="/organization">
         {{template "oauth_fields" .}}
-        <div class="org-list">
+        {{if .Empty}}
+        <p class="lede" role="status">{{.EmptyMessage}}</p>
+        <p class="lede">{{.EmptyHelp}}</p>
+        <button type="submit" name="action" value="cancel" class="btn-deny">Back to the application</button>
+        {{else}}
+        {{if .Single}}<p class="lede">This application will use this organization.</p>{{end}}
+        <fieldset class="org-list">
+            <legend class="visually-hidden">Organization</legend>
             {{range .Orgs}}
             <label class="org-choice">
                 {{if .LogoURL}}<img class="org-mark" src="{{.LogoURL}}" alt="">{{else}}<span class="org-mark" style="background:{{.MarkColor}}">{{.Initial}}</span>{{end}}
                 <span class="org-copy"><strong>{{.Name}}</strong><span>{{.Slug}}</span></span>
-                <input type="radio" name="organization" value="{{.Slug}}" required>
+                <input type="radio" name="organization" value="{{.ID}}" required{{if $.SelectedID}}{{if eq .ID $.SelectedID}} checked{{end}}{{end}}>
             </label>
             {{end}}
+        </fieldset>
+        <div class="buttons">
+            <button type="submit" name="action" value="cancel" class="btn-deny">Cancel</button>
+            <button type="submit" name="action" value="continue">Continue</button>
         </div>
-        <button type="submit">Continue</button>
+        {{end}}
     </form>
     </div>
 {{template "card_close" .}}

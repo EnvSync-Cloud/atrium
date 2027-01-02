@@ -56,6 +56,7 @@ function renderConfig(port, dsn, overrides) {
     "security:",
     `  issuer: "http://127.0.0.1:${port}"`,
     "  hash_algo: \"internal/hashalgo/algo.go\"",
+    "  data_key: \"MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\"",
     `  access_token_format: ${yamlValue(security.access_token_format || "opaque")}`,
     `  login_identifier: ${yamlValue(security.login_identifier || "username")}`,
     `  require_pkce: ${yamlValue(Boolean(security.require_pkce))}`,
@@ -240,7 +241,7 @@ async function startServer(overrides = {}) {
   const child = spawn(binPath, ["-config", cfgPath, "-port", String(port)], {
     cwd: repoRoot,
     stdio: ["ignore", "pipe", "pipe"],
-    env: process.env,
+    env: { ...process.env, ATRIUM_TEST_UNSAFE_FETCH: "1" },
   });
   let logs = "";
   const logPath = process.env.E2E_SERVER_LOG || "";

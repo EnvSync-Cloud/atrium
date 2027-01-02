@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{{.Brand.PageTitle}} - {{.Brand.ProductName}}</title>
-    {{if .Brand.FaviconURL}}<link rel="icon" href="{{.Brand.FaviconURL}}">{{end}}
+    <link rel="icon" type="image/png" href="{{if .Brand.FaviconURL}}{{.Brand.FaviconURL}}{{else}}/favicon.png{{end}}">
     <style>
         :root {
             --brand-primary: {{.Brand.PrimaryColor}};
@@ -60,6 +60,7 @@
             box-shadow: 0 18px 44px rgba(16, 18, 24, 0.28);
         }
         .card:has(.sheet-wide) { width: min(100%, 480px); }
+        .card:has(.sheet-wizard) { width: min(100%, 640px); }
         .card:has(.sheet-narrow) { width: min(100%, 380px); }
         .lockup {
             display: flex;
@@ -224,6 +225,7 @@
         }
         .or::before, .or::after { content: ""; height: 1px; flex: 1; background: var(--line); }
         .org-list { display: flex; flex-direction: column; gap: 8px; margin: 16px 0 8px; text-align: left; }
+        fieldset.org-list { border: 0; padding: 0; min-inline-size: 0; }
         .org-choice {
             display: grid;
             grid-template-columns: 40px minmax(0, 1fr) auto;
@@ -293,6 +295,23 @@
         }
         .social a:hover { background: #fafafa; }
         .social a:focus-visible { outline: 3px solid color-mix(in srgb, var(--brand-primary) 45%, white); outline-offset: 2px; }
+        .passkey-btn {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 100%;
+            height: 44px;
+            margin-top: 8px;
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            color: var(--ink);
+            font: inherit;
+            font-weight: 600;
+            background: #fff;
+            cursor: pointer;
+        }
+        .passkey-btn:hover { background: #fafafa; }
+        .passkey-status { margin-top: 8px; color: var(--muted); font-size: 0.85rem; text-align: center; }
         .below {
             margin: 18px 0 0;
             text-align: center;
@@ -319,6 +338,11 @@
             color: var(--muted);
             text-align: right;
         }
+        .grant-choice { display: flex; align-items: flex-start; gap: 10px; }
+        .grant-choice input { margin-top: 4px; }
+        .grant-label { display: block; }
+        .grant-note { display: block; margin-top: 4px; color: var(--muted); font-size: 0.8rem; font-weight: 400; }
+        .grant-desc { display: block; margin-top: 4px; color: var(--muted); font-size: 0.85rem; font-weight: 400; }
         .scope-list { margin-bottom: 8px; text-align: left; }
         .scope-list h3 { margin: 0 0 8px; font-size: 0.82rem; }
         .scope-item { margin: 8px 0; }
@@ -352,6 +376,89 @@
             .card { padding: 28px 20px 20px; }
             input.code, input.device-code { letter-spacing: 0.12em; font-size: 1.5rem; }
         }
+        .wizard-steps {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 8px;
+            list-style: none;
+            padding: 0;
+            margin: 0 0 22px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            color: var(--muted);
+        }
+        .wizard-steps li { display: flex; align-items: center; gap: 8px; }
+        .wizard-steps span {
+            width: 22px; height: 22px; border-radius: 999px;
+            display: grid; place-items: center;
+            border: 1px solid var(--line); font-size: 0.75rem;
+        }
+        .wizard-steps .is-current { color: var(--ink); }
+        .wizard-steps .is-current span, .wizard-steps .is-done span {
+            background: var(--brand-primary); color: #fff; border-color: transparent;
+        }
+        .client-card { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 14px; align-items: start; margin: 0 0 18px; }
+        .client-mark { width: 48px; height: 48px; position: relative; }
+        .client-logo, .client-initials {
+            width: 48px; height: 48px; border-radius: 12px; object-fit: cover;
+        }
+        .client-initials {
+            display: grid; place-items: center; background: color-mix(in srgb, var(--brand-primary) 18%, #e4e4e7);
+            color: var(--ink); font-weight: 700;
+        }
+        .client-copy h1 { text-align: left; margin-bottom: 4px; font-size: 1.35rem; }
+        .badge-unverified {
+            display: inline-block; padding: 2px 8px; border-radius: 999px;
+            background: #fff7ed; color: #9a3412; font-size: 0.75rem; font-weight: 700;
+            border: 1px solid #fdba74;
+        }
+        .disclosure { margin: 0 0 16px; }
+        .disclosure > div { display: grid; gap: 2px; padding: 10px 0; border-top: 1px solid var(--line); }
+        .disclosure dt { font-size: 0.75rem; font-weight: 700; color: var(--muted); }
+        .disclosure dd { margin: 0; }
+        .mono { font-family: ui-monospace, monospace; font-size: 0.82rem; }
+        .wrap { overflow-wrap: anywhere; }
+        .disclosure-links { display: flex; gap: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+        .warn, .info-callout {
+            border-radius: 8px; padding: 10px 12px; margin: 0 0 16px; font-size: 0.9rem; text-align: left;
+        }
+        .warn { background: #fff7ed; color: #9a3412; border: 1px solid #fdba74; }
+        .info-callout { background: color-mix(in srgb, var(--brand-primary) 8%, #fff); color: var(--ink); }
+        .preset-list { border: 0; padding: 0; margin: 0 0 16px; display: flex; flex-direction: column; gap: 8px; }
+        .preset-choice {
+            display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 10px; align-items: start;
+            border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; cursor: pointer;
+        }
+        .preset-choice:has(input:checked) { border-color: var(--brand-primary); }
+        .preset-choice input { margin-top: 4px; accent-color: var(--brand-primary); }
+        .advanced { margin: 0 0 16px; text-align: left; }
+        .advanced summary { cursor: pointer; font-weight: 600; }
+        .advanced textarea {
+            width: 100%; margin-top: 8px; min-height: 120px; padding: 10px 12px;
+            font-family: ui-monospace, monospace; font-size: 0.85rem;
+            border: 1px solid var(--line); border-radius: 8px;
+        }
+        .review-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin: 0 0 10px; }
+        .linkish {
+            width: auto; height: auto; margin: 0; padding: 0; background: none; color: var(--brand-primary);
+            font-weight: 600; border: 0; box-shadow: none;
+        }
+        .linkish:hover { filter: none; text-decoration: underline; }
+        .perm-group { margin: 16px 0; text-align: left; }
+        .perm-group h2, .perm-group summary { font-size: 0.95rem; font-weight: 700; }
+        .perm-group .count { color: var(--muted); font-weight: 600; }
+        .perm-sensitive { background: #fff7ed; border-radius: 12px; padding: 8px 12px; }
+        .warn-icon {
+            display: inline-grid; place-items: center; width: 18px; height: 18px; margin-right: 6px;
+            border-radius: 999px; background: #c2410c; color: #fff; font-size: 0.75rem;
+        }
+        .trust-footer { color: var(--muted); font-size: 0.85rem; text-align: left; margin: 18px 0 0; }
+        .step-heading { text-align: left; font-size: 1.15rem; margin: 0 0 16px; }
+        #org-filter {
+            width: 100%; margin: 8px 0 12px; padding: 10px 12px;
+            border: 1px solid var(--line); border-radius: 8px;
+        }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
         @media (forced-colors: active) {
             .card { border: 1px solid CanvasText; box-shadow: none; }
             button { border: 1px solid ButtonText; }
@@ -430,4 +537,137 @@
         <input type="hidden" name="organization" value="{{.Organization}}">
         <input type="hidden" name="requested_actor" value="{{.RequestedActor}}">
         <input type="hidden" name="next" value="{{.Next}}">
+        <input type="hidden" name="envsync_return_to" value="{{.EnvsyncReturnTo}}">
+{{end}}
+
+{{define "passkey_button"}}
+{{if .PasskeyEnabled}}
+    <div class="or">or</div>
+    <button type="button" class="passkey-btn" id="passkey-login">Sign in with a passkey</button>
+    <p class="passkey-status" id="passkey-status" hidden></p>
+{{end}}
+{{end}}
+
+{{define "passkey_script"}}
+{{if .PasskeyEnabled}}
+<script>
+(function(){
+  function b64urlToBuf(v){
+    v=(v||"").replace(/-/g,"+").replace(/_/g,"/");
+    while(v.length%4) v+="=";
+    var bin=atob(v);
+    var out=new Uint8Array(bin.length);
+    for(var i=0;i<bin.length;i++) out[i]=bin.charCodeAt(i);
+    return out.buffer;
+  }
+  function bufToB64url(buf){
+    var bytes=new Uint8Array(buf);
+    var s="";
+    for(var i=0;i<bytes.length;i++) s+=String.fromCharCode(bytes[i]);
+    return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+  }
+  function decodeGetOptions(pk){
+    pk.challenge=b64urlToBuf(pk.challenge);
+    if(pk.allowCredentials){
+      pk.allowCredentials=pk.allowCredentials.map(function(c){
+        c.id=b64urlToBuf(c.id);
+        return c;
+      });
+    }
+    return pk;
+  }
+  function encodeAssertion(cred){
+    var res=cred.response;
+    return {
+      id: cred.id,
+      rawId: bufToB64url(cred.rawId),
+      type: cred.type,
+      authenticatorAttachment: cred.authenticatorAttachment||"",
+      response: {
+        clientDataJSON: bufToB64url(res.clientDataJSON),
+        authenticatorData: bufToB64url(res.authenticatorData),
+        signature: bufToB64url(res.signature),
+        userHandle: res.userHandle ? bufToB64url(res.userHandle) : null
+      },
+      clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {}
+    };
+  }
+  function oauthPayload(){
+    var keys=["client_id","redirect_uri","response_type","scope","state","nonce","code_challenge","code_challenge_method","request_uri","prompt","login_hint","resource","response_mode","request","organization","requested_actor","next"];
+    var out={};
+    keys.forEach(function(k){
+      var el=document.querySelector('input[name="'+k+'"]');
+      if(el) out[k]=el.value;
+    });
+    return out;
+  }
+  function csrf(){
+    var el=document.querySelector('input[name="csrf_token"]');
+    return el ? el.value : "";
+  }
+  function status(msg){
+    var el=document.getElementById("passkey-status");
+    if(!el) return;
+    if(!msg){ el.hidden=true; el.textContent=""; return; }
+    el.hidden=false;
+    el.textContent=msg;
+  }
+  function username(){
+    var el=document.getElementById("username");
+    return el ? el.value : "";
+  }
+  async function begin(conditional){
+    var res=await fetch("/login/passkey/begin",{
+      method:"POST",
+      credentials:"same-origin",
+      headers:{"Content-Type":"application/json","X-CSRF-Token":csrf()},
+      body: JSON.stringify({username: username(), conditional: !!conditional})
+    });
+    if(!res.ok){
+      var err=await res.json().catch(function(){return {};});
+      throw new Error(err.error_description||"Passkey sign-in could not start");
+    }
+    return res.json();
+  }
+  async function finish(challengeId, credential){
+    var body=oauthPayload();
+    body.challenge_id=challengeId;
+    body.credential=credential;
+    var res=await fetch("/login/passkey/finish",{
+      method:"POST",
+      credentials:"same-origin",
+      headers:{"Content-Type":"application/json","X-CSRF-Token":csrf()},
+      body: JSON.stringify(body)
+    });
+    var data=await res.json().catch(function(){return {};});
+    if(!res.ok) throw new Error(data.error_description||"Passkey sign-in could not be completed");
+    if(data.redirect_to) window.location.href=data.redirect_to;
+  }
+  async function signIn(conditional){
+    if(!window.PublicKeyCredential){
+      status("Passkeys are not available in this browser.");
+      return;
+    }
+    try{
+      if(!conditional) status("Waiting for your passkey…");
+      var started=await begin(conditional);
+      var options={publicKey: decodeGetOptions(started.publicKey)};
+      if(conditional) options.mediation="conditional";
+      var cred=await navigator.credentials.get(options);
+      if(!cred) { if(!conditional) status(""); return; }
+      await finish(started.challenge_id, encodeAssertion(cred));
+    }catch(e){
+      if(conditional && (e.name==="NotAllowedError"||e.name==="AbortError")) return;
+      status(e.message||"Passkey sign-in could not be completed");
+    }
+  }
+  var btn=document.getElementById("passkey-login");
+  if(btn) btn.addEventListener("click", function(){ signIn(false); });
+  if({{if .AutoPasskey}}true{{else}}false{{end}}) signIn(false);
+  if(window.PublicKeyCredential && PublicKeyCredential.isConditionalMediationAvailable){
+    PublicKeyCredential.isConditionalMediationAvailable().then(function(ok){ if(ok) signIn(true); }).catch(function(){});
+  }
+})();
+</script>
+{{end}}
 {{end}}

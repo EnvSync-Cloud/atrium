@@ -33,13 +33,27 @@ func New(cfg *config.Config, db *database.DB, q queue.Queue) (*Server, error) {
 	}
 	s := &Server{cfg: cfg, router: built.Mux, close: built.Close}
 	s.server = &http.Server{
-		Addr:         fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
-		Handler:      s.router,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  120 * time.Second,
+		Addr:    fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
+		Handler: s.router,
 	}
+	TuneHTTP(s.server)
 	return s, nil
+}
+
+// TuneHTTP sets header, body, and keep-alive limits for the public auth server.
+// ReadTimeout stays long enough for a management upload. ReadHeaderTimeout closes
+// a connection that never finishes its headers. IdleTimeout keeps token clients
+// on a warm connection between introspect and userinfo calls.
+func TuneHTTP(srv *http.Server) {
+	if srv == nil {
+		return
+	}
+	srv.ReadHeaderTimeout = 10 * time.Second
+	srv.ReadTimeout = 30 * time.Second
+	srv.WriteTimeout = 30 * time.Second
+	srv.IdleTimeout = 120 * time.Second
+	srv.MaxHeaderBytes = 1 << 20
+	srv.SetKeepAlivesEnabled(true)
 }
 
 func (s *Server) GetRouter() *chi.Mux {

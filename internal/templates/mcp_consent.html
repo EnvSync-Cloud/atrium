@@ -1,0 +1,200 @@
+{{template "head" .}}
+    <div class="sheet-wide sheet-wizard">
+    <ol class="wizard-steps" aria-label="Authorization steps">
+        <li class="{{if eq .Step 1}}is-current{{else if gt .Step 1}}is-done{{end}}"><span>1</span> Access</li>
+        <li class="{{if eq .Step 2}}is-current{{else if gt .Step 2}}is-done{{end}}"><span>2</span> Organization</li>
+        <li class="{{if eq .Step 3}}is-current{{end}}"><span>3</span> Review</li>
+    </ol>
+    <h2 class="step-heading">{{.Brand.Heading}}</h2>
+
+    <section class="client-card">
+        <div class="client-mark">
+            {{if .LogoURL}}<img class="client-logo" src="{{.LogoURL}}" alt="" width="48" height="48" onerror="this.hidden=true;var f=this.nextElementSibling;if(f){f.hidden=false}">{{end}}
+            <span class="client-initials"{{if .LogoURL}} hidden{{end}}>{{.Initials}}</span>
+        </div>
+        <div class="client-copy">
+            <h1>{{.DisplayName}}</h1>
+            <p class="who">{{.UserDisplay}}</p>
+            <p><span class="badge-unverified">Unverified client</span></p>
+            <p class="lede">The name and logo were supplied by the client and are not verified by EnvSync.</p>
+        </div>
+    </section>
+
+    <dl class="disclosure">
+        <div><dt>Client ID</dt><dd class="mono wrap">{{.ClientID}}</dd></div>
+        <div><dt>Redirect destination</dt><dd class="mono">{{.RedirectHost}}</dd></div>
+        <div><dt>Redirect URI</dt><dd class="mono wrap">{{.RedirectURI}}</dd></div>
+        {{if or .ClientURI .TOSURI .PolicyURI}}
+        <div class="disclosure-links">
+            {{if .ClientURI}}<a href="{{.ClientURI}}" rel="noopener noreferrer" target="_blank">Website</a>{{end}}
+            {{if .TOSURI}}<a href="{{.TOSURI}}" rel="noopener noreferrer" target="_blank">Terms</a>{{end}}
+            {{if .PolicyURI}}<a href="{{.PolicyURI}}" rel="noopener noreferrer" target="_blank">Privacy</a>{{end}}
+        </div>
+        {{end}}
+    </dl>
+    {{if .LocalRedirect}}<div class="warn" role="status">Local redirect. This application will send you back to this device ({{.RedirectHost}}). Only continue if you started this request yourself.</div>{{end}}
+
+    {{if .ScopeError}}<div class="error">{{.ScopeError}}</div>{{end}}
+
+    <form method="POST" action="/consent" id="mcp-wizard">
+        {{template "oauth_fields" .}}
+        <input type="hidden" name="wizard_step" value="{{.Step}}">
+        {{if ne .Step 1}}<input type="hidden" name="preset" value="{{.Preset}}">{{end}}
+        <input type="hidden" name="base_scopes" value="{{range $i, $s := .BaseScopeList}}{{if $i}} {{end}}{{$s}}{{end}}">
+
+        {{if eq .Step 1}}
+        <fieldset class="preset-list">
+            <legend>Access level</legend>
+            <label class="preset-choice"><input type="radio" name="preset" value="minimal"{{if eq .Preset "minimal"}} checked{{end}}><span><strong>Minimal</strong><span class="grant-desc">Required baseline, check access, and read guides.</span></span></label>
+            <label class="preset-choice"><input type="radio" name="preset" value="readonly"{{if eq .Preset "readonly"}} checked{{end}}><span><strong>Read only</strong><span class="grant-desc">Minimal plus read access to projects, environments, secrets, and organization data.</span></span></label>
+            <label class="preset-choice"><input type="radio" name="preset" value="full"{{if eq .Preset "full"}} checked{{end}}><span><strong>Full access</strong><span class="grant-desc">Read and write. Sensitive permissions stay off until you opt in on the last step.</span></span></label>
+        </fieldset>
+        <details class="advanced">
+            <summary>Advanced → Edit base scopes</summary>
+            <label for="raw_scopes">Scopes</label>
+            <textarea id="raw_scopes" name="raw_scopes" rows="6" placeholder="openid&#10;mcp:access.read">{{.BaseScopes}}</textarea>
+            <input type="hidden" name="use_raw" id="use_raw" value="">
+        </details>
+        <p class="info-callout">{{.Callout}}</p>
+        <div class="buttons">
+            <button type="submit" name="action" value="cancel" class="btn-deny">Cancel</button>
+            <button type="submit" name="action" value="continue" class="btn-approve">Continue</button>
+        </div>
+        {{end}}
+
+        {{if eq .Step 2}}
+        <p class="who">Signed in as {{.UserDisplay}}</p>
+        {{if .OrgEmpty}}
+        <p class="lede" role="status">{{.EmptyMessage}}</p>
+        <p class="lede">{{.EmptyHelp}}</p>
+        <div class="buttons">
+            <button type="submit" name="action" value="cancel" class="btn-deny">Cancel</button>
+            <button type="submit" name="action" value="review" class="btn-approve" disabled>Review permissions</button>
+        </div>
+        {{else}}
+        <label for="org-filter">Search organizations</label>
+        <input type="search" id="org-filter" placeholder="Filter by name" autocomplete="off">
+        <fieldset class="org-list">
+            <legend class="visually-hidden">Organization</legend>
+            {{range .Orgs}}
+            <label class="org-choice" data-name="{{.Name}}" data-slug="{{.Slug}}">
+                {{if .LogoURL}}<img class="org-mark" src="{{.LogoURL}}" alt="">{{else}}<span class="org-mark" style="background:{{.MarkColor}}">{{.Initial}}</span>{{end}}
+                <span class="org-copy"><strong>{{.Name}}</strong><span>{{.Slug}}</span></span>
+                <input type="radio" name="organization" value="{{.ID}}"{{if $.SelectedOrgID}}{{if eq .ID $.SelectedOrgID}} checked{{end}}{{end}}>
+            </label>
+            {{end}}
+        </fieldset>
+        <div class="buttons">
+            <button type="submit" name="action" value="cancel" class="btn-deny">Cancel</button>
+            <button type="submit" name="action" value="review" class="btn-approve" id="review-btn"{{if .ReviewDisabled}} disabled{{end}}>Review permissions</button>
+        </div>
+        {{end}}
+        {{end}}
+
+        {{if eq .Step 3}}
+        <p class="who">Signed in as {{.UserDisplay}}</p>
+        <div class="review-row">
+            <p><strong>Access to {{if .OrgName}}{{.OrgName}}{{else}}your organization{{end}}</strong></p>
+            <button type="submit" name="action" value="edit_org" class="linkish">Edit</button>
+        </div>
+        <div class="review-row">
+            <p><strong>Requested permissions</strong> <span id="perm-count">{{.PermissionCount}}</span></p>
+            <button type="submit" name="action" value="edit_scopes" class="linkish">Edit Permissions</button>
+        </div>
+
+        <section class="perm-group">
+            <h2>Required</h2>
+            <ul class="grant">
+                {{range .Required}}<li><span class="grant-label">{{.Label}}</span><span class="grant-note">Required</span><span class="grant-id">{{.Name}}</span></li>{{end}}
+                <li><span class="grant-label">Access limited to {{if .OrgName}}{{.OrgName}}{{else}}the selected organization{{end}}</span><span class="grant-note">Required</span></li>
+            </ul>
+        </section>
+
+        {{if .Sensitive}}
+        <section class="perm-group perm-sensitive">
+            <h2><span class="warn-icon" aria-hidden="true">!</span> Sensitive scopes</h2>
+            <ul class="grant">
+                {{range .Sensitive}}
+                <li>
+                    <label class="grant-choice">
+                        <input type="checkbox" name="sensitive_scope" value="{{.Name}}">
+                        <span><span class="grant-label">{{.Label}}</span></span>
+                    </label>
+                    <span class="grant-id">{{.Name}}</span>
+                </li>
+                {{end}}
+            </ul>
+        </section>
+        {{end}}
+
+        {{range .Groups}}
+        <details class="perm-group" open>
+            <summary>{{.Name}} <span class="count">{{len .Scopes}}</span></summary>
+            <ul class="grant">
+                {{range .Scopes}}
+                <li>
+                    <label class="grant-choice">
+                        <input type="checkbox" name="grant_scope" value="{{.Name}}"{{if index $.SelectedSet .Name}} checked{{end}}>
+                        <span><span class="grant-label">{{.Label}}</span>{{if .Description}}<span class="grant-desc">{{.Description}}</span>{{end}}</span>
+                    </label>
+                    <span class="grant-id">{{.Name}}</span>
+                </li>
+                {{end}}
+            </ul>
+        </details>
+        {{end}}
+
+        <p class="trust-footer">Only authorize access if you trust this application. You can manage or revoke this app's access anytime in <a href="/profile">Atrium → Profile → Applications → Remove</a>.</p>
+        <div class="buttons">
+            <button type="submit" name="action" value="cancel" class="btn-deny">Cancel</button>
+            <button type="submit" name="action" value="authorize" class="btn-approve">Authorize</button>
+        </div>
+        {{end}}
+    </form>
+    </div>
+    <script>
+    (function(){
+      var raw = document.getElementById("raw_scopes");
+      var useRaw = document.getElementById("use_raw");
+      if (raw && useRaw) {
+        raw.addEventListener("input", function(){ useRaw.value = raw.value.trim() ? "1" : ""; });
+        var details = raw.closest("details");
+        if (details) {
+          details.addEventListener("toggle", function(){ if (details.open && raw.value.trim()) { useRaw.value = "1"; } });
+        }
+      }
+      var filter = document.getElementById("org-filter");
+      if (filter) {
+        filter.addEventListener("input", function(){
+          var q = filter.value.toLowerCase();
+          document.querySelectorAll(".org-choice").forEach(function(el){
+            var name = (el.getAttribute("data-name")||"").toLowerCase();
+            var slug = (el.getAttribute("data-slug")||"").toLowerCase();
+            el.hidden = q && name.indexOf(q) < 0 && slug.indexOf(q) < 0;
+          });
+        });
+      }
+      var review = document.getElementById("review-btn");
+      if (review) {
+        var form = document.getElementById("mcp-wizard");
+        function sync(){
+          review.disabled = !form.querySelector('input[name="organization"]:checked');
+        }
+        form.addEventListener("change", sync);
+        sync();
+      }
+      var count = document.getElementById("perm-count");
+      if (count) {
+        var required = document.querySelectorAll(".perm-group .grant-note").length;
+        function tally(){
+          var n = document.querySelectorAll('input[name="grant_scope"]:checked').length
+            + document.querySelectorAll('input[name="sensitive_scope"]:checked').length
+            + required;
+          count.textContent = n;
+        }
+        document.getElementById("mcp-wizard").addEventListener("change", tally);
+      }
+    })();
+    </script>
+{{template "card_close" .}}
+{{template "brand_footer" .}}

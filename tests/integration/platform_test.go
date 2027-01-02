@@ -126,11 +126,15 @@ func TestCIMDFetchOnceThenDisabled(t *testing.T) {
 	var meta *httptest.Server
 	meta = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
+		clientID := meta.URL + "/client.json"
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"client_id":     meta.URL,
+			"client_id":     clientID,
 			"client_name":   "Metadata App",
 			"redirect_uris": []string{"https://app.example/cb"},
 			"grant_types":   []string{"authorization_code"},
+			"client_uri":    "https://app.example",
+			"tos_uri":       "https://app.example/tos",
+			"policy_uri":    "https://app.example/privacy",
 		})
 	}))
 	defer meta.Close()
@@ -142,10 +146,13 @@ func TestCIMDFetchOnceThenDisabled(t *testing.T) {
 	})
 	defer cleanup()
 	db = platformDB
-	clientID := meta.URL
-	authorize := ts.URL + "/oauth/authorize?client_id=" + url.QueryEscape(clientID) + "&redirect_uri=" + url.QueryEscape("https://app.example/cb") + "&response_type=code&scope=openid"
+	clientID := meta.URL + "/client.json"
+	authorize := ts.URL + "/oauth/authorize?client_id=" + url.QueryEscape(clientID) +
+		"&redirect_uri=" + url.QueryEscape("https://app.example/cb") +
+		"&response_type=code&scope=openid" +
+		"&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"
 	for i := 0; i < 2; i++ {
-		resp, err := http.Get(authorize)
+		resp, err := noFollowClient().Get(authorize)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -161,7 +168,7 @@ func TestCIMDFetchOnceThenDisabled(t *testing.T) {
 	if _, err := db.Exec(`UPDATE clients SET cimd_enabled = 0 WHERE id = ?`, clientID); err != nil {
 		t.Fatal(err)
 	}
-	resp, err := http.Get(authorize)
+	resp, err := noFollowClient().Get(authorize)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,16 +462,7 @@ func userAccessToken(t *testing.T, ts *httptest.Server) string {
 	t.Helper()
 	mgmt := managementAccessToken(t, ts.URL)
 	createUser(t, ts.URL, mgmt)
-	reg, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"User","redirect_uris":["https://example.com/cb"],"grant_types":["password"],"scope":"openid"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var client struct {
-		ID     string `json:"client_id"`
-		Secret string `json:"client_secret"`
-	}
-	_ = json.NewDecoder(reg.Body).Decode(&client)
-	_ = reg.Body.Close()
+	client := registerClient(t, ts.URL, `{"client_name":"User","redirect_uris":["https://example.com/cb"],"grant_types":["password"],"scope":"openid"}`)
 	form := url.Values{}
 	form.Set("grant_type", "password")
 	form.Set("username", "ada")

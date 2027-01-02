@@ -12,7 +12,11 @@ import (
 
 func (h *Handler) handleClientCredentialsToken(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("oauth.Handler.handleClientCredentialsToken")()
-	clientID, clientSecret := presentedClient(r)
+	clientID, clientSecret, authErr := h.credentials(r)
+	if authErr != nil {
+		writeTokenError(w, http.StatusUnauthorized, "invalid_client", "Invalid client credentials")
+		return
+	}
 
 	if clientID == "" {
 		writeTokenError(w, http.StatusBadRequest, "invalid_client", "Client credentials required")
@@ -64,7 +68,7 @@ func (h *Handler) handleClientCredentialsToken(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	scopes, err := service.AllowedScopes(r.Form.Get("scope"), client.Scopes)
+	scopes, err := service.AllowedScopes(r.Form.Get("scope"), h.allowList(client))
 	if err != nil {
 		writeTokenError(w, http.StatusBadRequest, "invalid_scope", err.Error())
 		return
@@ -78,9 +82,9 @@ func (h *Handler) handleClientCredentialsToken(w http.ResponseWriter, r *http.Re
 	}
 
 	resource := r.Form.Get("resource")
-	accessToken, err := h.issueAccessTokenFor(r.Context(), clientID, "", strings.Join(scopes, " "), tokenType, orgID, orgSlug, resource, "")
+	accessToken, err := h.issueAccessTokenFor(r.Context(), clientID, "", strings.Join(scopes, " "), tokenType, orgID, orgSlug, resource, "", dpopJKT)
 	if err != nil {
-		writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to generate access token")
+		writeAccessTokenFailure(w, err)
 		return
 	}
 
@@ -95,6 +99,7 @@ func (h *Handler) handleClientCredentialsToken(w http.ResponseWriter, r *http.Re
 		ExpiresAt: time.Now().Add(h.cfg.Security.AccessTokenLifetime),
 	}
 
+	h.stampCert(r, accessTok)
 	if err := h.tokenRepo.SaveAccessToken(accessTok); err != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to save access token: "+err.Error())
 		return

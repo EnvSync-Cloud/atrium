@@ -16,7 +16,11 @@ import (
 
 func (h *Handler) handlePasswordToken(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("oauth.Handler.handlePasswordToken")()
-	clientID, clientSecret := presentedClient(r)
+	clientID, clientSecret, authErr := h.credentials(r)
+	if authErr != nil {
+		writeTokenError(w, http.StatusUnauthorized, "invalid_client", "Invalid client credentials")
+		return
+	}
 
 	if clientID == "" {
 		writeTokenError(w, http.StatusBadRequest, "invalid_client", "Client credentials required")
@@ -56,6 +60,11 @@ func (h *Handler) handlePasswordToken(w http.ResponseWriter, r *http.Request) {
 	}
 	tokenType := boundTokenType(client)
 
+	if h.cfg != nil && h.cfg.Security.DisablePasswords {
+		writeTokenError(w, http.StatusBadRequest, "invalid_grant", "Passwords are disabled")
+		return
+	}
+
 	username := r.Form.Get("username")
 	password := r.Form.Get("password")
 
@@ -66,6 +75,11 @@ func (h *Handler) handlePasswordToken(w http.ResponseWriter, r *http.Request) {
 
 	if h.userSvc == nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", "Password hasher is not configured")
+		return
+	}
+
+	if existing, lookupErr := h.userSvc.FindByLogin(username); lookupErr == nil && existing.NeedsMigration() {
+		writeTokenError(w, http.StatusBadRequest, "migration_required", "Set a password in the browser before using this grant")
 		return
 	}
 
@@ -81,7 +95,7 @@ func (h *Handler) handlePasswordToken(w http.ResponseWriter, r *http.Request) {
 		h.logins.Record(user, r, true, false)
 	}
 
-	scopes, err := service.AllowedScopes(r.Form.Get("scope"), client.Scopes)
+	scopes, err := service.AllowedScopes(r.Form.Get("scope"), h.allowList(client))
 	if err != nil {
 		writeTokenError(w, http.StatusBadRequest, "invalid_scope", err.Error())
 		return
@@ -96,11 +110,16 @@ func (h *Handler) handlePasswordToken(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusBadRequest, orgCode, orgDesc)
 		return
 	}
+	scopes, err = h.narrowScopes(user.ID, orgID, client.ID, scopes)
+	if err != nil {
+		writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to resolve scopes")
+		return
+	}
 
 	resource := r.Form.Get("resource")
-	accessToken, err := h.issueAccessTokenFor(r.Context(), clientID, user.ID, strings.Join(scopes, " "), tokenType, orgID, orgSlug, resource, "")
+	accessToken, err := h.issueAccessTokenFor(r.Context(), clientID, user.ID, strings.Join(scopes, " "), tokenType, orgID, orgSlug, resource, "", dpopJKT)
 	if err != nil {
-		writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to generate access token")
+		writeAccessTokenFailure(w, err)
 		return
 	}
 
@@ -134,6 +153,7 @@ func (h *Handler) handlePasswordToken(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:   time.Now().Add(h.cfg.Security.RefreshTokenLifetime),
 	}
 
+	h.stampCert(r, accessTok)
 	if err := h.tokenRepo.SaveAccessToken(accessTok); err != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to save access token")
 		return

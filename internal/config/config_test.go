@@ -126,6 +126,43 @@ func TestSocialValidation(t *testing.T) {
 	}
 }
 
+func TestHostedAuthURLValidation(t *testing.T) {
+	if DefaultConfig().Social.HostedAuthURL != "" {
+		t.Fatal("hosted_auth_url must default to empty")
+	}
+	cfg := DefaultConfig()
+	if err := ValidateSocial(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Social.HostedAuthURL = "https://envsync.cloud/auth"
+	if err := ValidateSocial(cfg); err == nil {
+		t.Fatal("expected hosted_auth_url outside the allowlist to fail")
+	}
+	cfg.Social.ReturnAllowlist = []string{"https://envsync.cloud/auth"}
+	cfg.Social.HostedAuthURL = " https://envsync.cloud/auth "
+	if err := ValidateSocial(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Social.HostedAuthURL != "https://envsync.cloud/auth" {
+		t.Fatalf("hosted_auth_url = %q", cfg.Social.HostedAuthURL)
+	}
+	cfg.Social.HostedAuthURL = "javascript:alert(1)"
+	cfg.Social.ReturnAllowlist = []string{"javascript:alert(1)"}
+	if err := ValidateSocial(cfg); err == nil {
+		t.Fatal("expected a non-http hosted_auth_url to fail")
+	}
+	parsed, err := Parse([]byte("social:\n  hosted_auth_url: https://EnvSync.cloud/auth\n  return_allowlist:\n    - https://envsync.cloud/auth\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Social.HostedAuthURL != "https://EnvSync.cloud/auth" {
+		t.Fatalf("parsed hosted_auth_url = %q", parsed.Social.HostedAuthURL)
+	}
+	if _, err := Parse([]byte("social:\n  hosted_auth_url: https://evil.example/auth\n")); err == nil {
+		t.Fatal("expected parse to reject a hosted_auth_url that is not allowlisted")
+	}
+}
+
 func TestNotifyType(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Normalize()
@@ -143,6 +180,22 @@ func TestNotifyType(t *testing.T) {
 	cfg.Notify.Type = "redis"
 	if err := ValidatePlatform(cfg); err == nil {
 		t.Fatal("expected redis without an address to fail")
+	}
+}
+
+func TestUserMetadataClaimSource(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.OIDC.ClaimMappings = []ClaimMapping{{Claim: "locale", Source: "user.locale"}}
+	if err := ValidatePlatform(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.OIDC.ClaimMappings = []ClaimMapping{{Claim: "locale", Source: "user."}}
+	if err := ValidatePlatform(cfg); err == nil {
+		t.Fatal("expected an empty user source to fail")
+	}
+	cfg.OIDC.ClaimMappings = []ClaimMapping{{Claim: "locale", Source: "attr.plan"}}
+	if err := ValidatePlatform(cfg); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -199,5 +252,52 @@ func TestBrandingRejectsBadValues(t *testing.T) {
 	cfg.Branding.Templates = filepath.Join(t.TempDir(), "missing-templates")
 	if err := ValidateBranding(cfg); err == nil {
 		t.Fatal("expected missing templates dir to fail")
+	}
+}
+
+func TestRegistrationPolicyDefaults(t *testing.T) {
+	cfg := DefaultConfig()
+	if !cfg.Registration.DCREnabled {
+		t.Fatal("dcr stays enabled by default")
+	}
+	if cfg.Registration.DCRRateLimitMax != 10 || cfg.Registration.DCRRateLimitWindowMS != 60000 {
+		t.Fatalf("limits %+v", cfg.Registration)
+	}
+	if len(cfg.Registration.DCRRedirectAllowlist) != 0 {
+		t.Fatalf("allowlist %+v", cfg.Registration.DCRRedirectAllowlist)
+	}
+
+	loaded, err := Parse([]byte("registration:\n  dcr_enabled: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Registration.DCREnabled {
+		t.Fatal("explicit dcr_enabled false was overwritten")
+	}
+	if loaded.Registration.DCRRateLimitMax != 10 || loaded.Registration.DCRRateLimitWindowMS != 60000 {
+		t.Fatalf("omitted limits %+v", loaded.Registration)
+	}
+	if len(loaded.Registration.DCRRedirectAllowlist) != 0 {
+		t.Fatal("omitted allow list was not empty")
+	}
+
+	if _, err := Parse([]byte("registration:\n  dcr_rate_limit_max: 0\n")); err == nil || !strings.Contains(err.Error(), "dcr_rate_limit_max must be between 1 and 10000") {
+		t.Fatalf("max 0: %v", err)
+	}
+	if _, err := Parse([]byte("registration:\n  dcr_rate_limit_window_ms: 999\n")); err == nil || !strings.Contains(err.Error(), "dcr_rate_limit_window_ms must be between 1000 and 86400000") {
+		t.Fatalf("window: %v", err)
+	}
+	if _, err := Parse([]byte("registration:\n  dcr_redirect_allowlist:\n    - javascript:alert(1)\n")); err == nil || !strings.Contains(err.Error(), "dcr_redirect_allowlist") {
+		t.Fatalf("allow list: %v", err)
+	}
+	if _, err := Parse([]byte("registration:\n  dcr_redirect_allowlist:\n    - http://public.example/cb\n")); err == nil || !strings.Contains(err.Error(), "https callbacks") {
+		t.Fatalf("public http: %v", err)
+	}
+	ok, err := Parse([]byte("registration:\n  dcr_redirect_allowlist:\n    - https://app.example/cb\n    - http://127.0.0.1:6274/callback\n  dcr_rate_limit_max: 10\n  dcr_rate_limit_window_ms: 60000\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ok.Registration.DCRRedirectAllowlist) != 2 || !ok.Registration.DCREnabled {
+		t.Fatalf("parsed %+v", ok.Registration)
 	}
 }

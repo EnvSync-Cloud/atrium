@@ -1,21 +1,26 @@
 package controller
 
 import (
+	"database/sql"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/bravo68web/atrium/internal/branding"
 	"github.com/bravo68web/atrium/internal/config"
 	"github.com/bravo68web/atrium/internal/handlers/oauth"
+	"github.com/bravo68web/atrium/internal/mailer"
 	"github.com/bravo68web/atrium/internal/models"
 	"github.com/bravo68web/atrium/internal/push"
 	"github.com/bravo68web/atrium/internal/service"
@@ -33,6 +38,7 @@ type WebController struct {
 	social       *service.SocialService
 	audit        *service.AuditLog
 	push         *push.Handler
+	webauthn     *service.WebAuthnService
 }
 
 func (c *WebController) SetPush(h *push.Handler) {
@@ -58,20 +64,6 @@ func ParseTemplates(templateFS embed.FS, overlayDir string) (*template.Template,
 	defer telemetry.Step("controller.ParseTemplates")()
 	funcMap := template.FuncMap{
 		"split": strings.Split,
-		"scopeLabel": func(scope string) string {
-			switch scope {
-			case "openid":
-				return "Sign you in"
-			case "profile":
-				return "Read your profile"
-			case "email":
-				return "Read your email address"
-			case "offline_access":
-				return "Stay signed in"
-			default:
-				return scope
-			}
-		},
 	}
 	tmpl, err := template.New("").Funcs(funcMap).ParseFS(templateFS, "internal/templates/*.html")
 	if err != nil {
@@ -150,12 +142,42 @@ func (c *WebController) renderPage(w http.ResponseWriter, r *http.Request, page,
 	}
 	secure := c != nil && c.cfg != nil && c.cfg.Server.TLS.Enabled
 	extra["CSRFToken"] = issueCSRF(w, r, secure)
+	switch page {
+	case "login.html", "mfa.html", "mfa_enroll.html":
+		setNoStore(w)
+	}
+	if page == "mfa.html" {
+		if _, ok := extra["ShowHostedCancel"]; !ok {
+			extra["ShowHostedCancel"] = c.hostedAuthURL() != ""
+		}
+	}
 	if c != nil && c.cfg != nil {
 		extra["BotProvider"] = c.cfg.Security.BotProtection.Provider
 		extra["BotSiteKey"] = c.cfg.Security.BotProtection.SiteKey
 	}
 	if page == "login.html" {
 		heading = c.theme.LoginTitle()
+		first := c != nil && c.cfg != nil && c.cfg.Security.IdentifierFirst
+		if _, ok := extra["IdentifierFirst"]; !ok {
+			extra["IdentifierFirst"] = first
+		}
+		if _, ok := extra["AskPassword"]; !ok {
+			extra["AskPassword"] = !first
+		}
+		if c.cfg != nil && c.cfg.Security.DisablePasswords {
+			extra["AskPassword"] = false
+			extra["Passwordless"] = true
+			extra["PasswordlessMode"] = c.cfg.Security.PasswordlessMode
+			if extra["PasswordlessMode"] == "" {
+				extra["PasswordlessMode"] = "otp"
+			}
+		}
+		if _, ok := extra["PasskeyEnabled"]; !ok {
+			extra["PasskeyEnabled"] = c.passkeysOn()
+		}
+		if _, ok := extra["AutoPasskey"]; !ok && r != nil {
+			extra["AutoPasskey"] = r.URL.Query().Get("passkey") == "1"
+		}
 	}
 	data := oauthTemplateData(params, extra)
 	clientName := ""
@@ -172,7 +194,9 @@ func (c *WebController) renderPage(w http.ResponseWriter, r *http.Request, page,
 			q.Set(k, v)
 		}
 	}
-	data["OAuthQuery"] = q.Encode()
+	// Already encoded. Mark it safe so href="...?{{.OAuthQuery}}" does not
+	// percent-encode "&" and "=" a second time and drop client_id.
+	data["OAuthQuery"] = template.URL(q.Encode())
 	if c.templates == nil {
 		http.Error(w, "template unavailable", http.StatusInternalServerError)
 		return
@@ -193,6 +217,12 @@ func (c *WebController) getSession(r *http.Request) *oauth.Session {
 
 func (c *WebController) redirectAfterLogin(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	defer telemetry.Step("controller.WebController.redirectAfterLogin")()
+	// prompt=login forced a fresh sign-in. Leaving it on the authorize URL
+	// sends the browser back to /login.
+	if params == nil {
+		params = map[string]string{}
+	}
+	params["prompt"] = stripPromptValue(params["prompt"], "login")
 	next := SafeNext(params["next"])
 	if isLocalURL(next) {
 		http.Redirect(w, r, next, http.StatusFound)
@@ -221,7 +251,11 @@ func isValidRedirectURL(raw string) bool {
 		return parsed.Hostname() != ""
 	case "http":
 		host := parsed.Hostname()
-		return host == "localhost" || host == "127.0.0.1"
+		if host == "localhost" {
+			return true
+		}
+		ip := net.ParseIP(host)
+		return ip != nil && ip.IsLoopback()
 	default:
 		return false
 	}
@@ -258,7 +292,7 @@ func (c *WebController) buildAuthorizeURL(params map[string]string) string {
 	defer telemetry.Step("controller.WebController.buildAuthorizeURL")()
 	parts := []string{}
 	for k, v := range params {
-		if v != "" && k != "next" {
+		if v != "" && k != "next" && k != service.EnvsyncReturnParam {
 			parts = append(parts, k+"="+url.QueryEscape(v))
 		}
 	}
@@ -269,23 +303,24 @@ func (c *WebController) buildAuthorizeURL(params map[string]string) string {
 func extractOAuthParams(r *http.Request) map[string]string {
 	defer telemetry.Step("controller.extractOAuthParams")()
 	return map[string]string{
-		"client_id":             r.URL.Query().Get("client_id"),
-		"redirect_uri":          r.URL.Query().Get("redirect_uri"),
-		"response_type":         r.URL.Query().Get("response_type"),
-		"scope":                 r.URL.Query().Get("scope"),
-		"state":                 r.URL.Query().Get("state"),
-		"nonce":                 r.URL.Query().Get("nonce"),
-		"code_challenge":        r.URL.Query().Get("code_challenge"),
-		"code_challenge_method": r.URL.Query().Get("code_challenge_method"),
-		"request_uri":           r.URL.Query().Get("request_uri"),
-		"prompt":                r.URL.Query().Get("prompt"),
-		"login_hint":            r.URL.Query().Get("login_hint"),
-		"resource":              r.URL.Query().Get("resource"),
-		"response_mode":         r.URL.Query().Get("response_mode"),
-		"request":               r.URL.Query().Get("request"),
-		"organization":          r.URL.Query().Get("organization"),
-		"requested_actor":       r.URL.Query().Get("requested_actor"),
-		"next":                  r.URL.Query().Get("next"),
+		"client_id":                r.URL.Query().Get("client_id"),
+		"redirect_uri":             r.URL.Query().Get("redirect_uri"),
+		"response_type":            r.URL.Query().Get("response_type"),
+		"scope":                    r.URL.Query().Get("scope"),
+		"state":                    r.URL.Query().Get("state"),
+		"nonce":                    r.URL.Query().Get("nonce"),
+		"code_challenge":           r.URL.Query().Get("code_challenge"),
+		"code_challenge_method":    r.URL.Query().Get("code_challenge_method"),
+		"request_uri":              r.URL.Query().Get("request_uri"),
+		"prompt":                   r.URL.Query().Get("prompt"),
+		"login_hint":               r.URL.Query().Get("login_hint"),
+		"resource":                 r.URL.Query().Get("resource"),
+		"response_mode":            r.URL.Query().Get("response_mode"),
+		"request":                  r.URL.Query().Get("request"),
+		"organization":             r.URL.Query().Get("organization"),
+		"requested_actor":          r.URL.Query().Get("requested_actor"),
+		"next":                     r.URL.Query().Get("next"),
+		service.EnvsyncReturnParam: r.URL.Query().Get(service.EnvsyncReturnParam),
 	}
 }
 
@@ -293,23 +328,24 @@ func extractOAuthParams(r *http.Request) map[string]string {
 func extractOAuthParamsFromForm(r *http.Request) map[string]string {
 	defer telemetry.Step("controller.extractOAuthParamsFromForm")()
 	return map[string]string{
-		"client_id":             r.FormValue("client_id"),
-		"redirect_uri":          r.FormValue("redirect_uri"),
-		"response_type":         r.FormValue("response_type"),
-		"scope":                 r.FormValue("scope"),
-		"state":                 r.FormValue("state"),
-		"nonce":                 r.FormValue("nonce"),
-		"code_challenge":        r.FormValue("code_challenge"),
-		"code_challenge_method": r.FormValue("code_challenge_method"),
-		"request_uri":           r.FormValue("request_uri"),
-		"prompt":                r.FormValue("prompt"),
-		"login_hint":            r.FormValue("login_hint"),
-		"resource":              r.FormValue("resource"),
-		"response_mode":         r.FormValue("response_mode"),
-		"request":               r.FormValue("request"),
-		"organization":          r.FormValue("organization"),
-		"requested_actor":       r.FormValue("requested_actor"),
-		"next":                  r.FormValue("next"),
+		"client_id":                r.FormValue("client_id"),
+		"redirect_uri":             r.FormValue("redirect_uri"),
+		"response_type":            r.FormValue("response_type"),
+		"scope":                    r.FormValue("scope"),
+		"state":                    r.FormValue("state"),
+		"nonce":                    r.FormValue("nonce"),
+		"code_challenge":           r.FormValue("code_challenge"),
+		"code_challenge_method":    r.FormValue("code_challenge_method"),
+		"request_uri":              r.FormValue("request_uri"),
+		"prompt":                   r.FormValue("prompt"),
+		"login_hint":               r.FormValue("login_hint"),
+		"resource":                 r.FormValue("resource"),
+		"response_mode":            r.FormValue("response_mode"),
+		"request":                  r.FormValue("request"),
+		"organization":             r.FormValue("organization"),
+		"requested_actor":          r.FormValue("requested_actor"),
+		"next":                     r.FormValue("next"),
+		service.EnvsyncReturnParam: r.FormValue(service.EnvsyncReturnParam),
 	}
 }
 
@@ -334,6 +370,7 @@ func oauthTemplateData(params map[string]string, extra map[string]interface{}) m
 		"Organization":        params["organization"],
 		"RequestedActor":      params["requested_actor"],
 		"Next":                params["next"],
+		"EnvsyncReturnTo":     params[service.EnvsyncReturnParam],
 	}
 	for k, v := range extra {
 		data[k] = v
@@ -432,6 +469,7 @@ func (c *WebController) HandlePushApprove(w http.ResponseWriter, r *http.Request
 
 func (c *WebController) HandleLoginPage(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleLoginPage")()
+	setNoStore(w)
 	params := extractOAuthParams(r)
 	c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
 		"Error":     "",
@@ -441,15 +479,32 @@ func (c *WebController) HandleLoginPage(w http.ResponseWriter, r *http.Request) 
 
 func (c *WebController) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleLogin")()
+	setNoStore(w)
 	_ = r.ParseForm()
 	if !csrfOK(r) {
 		rejectCSRF(w)
 		return
 	}
-	username := r.FormValue("username")
+	username := strings.TrimSpace(r.FormValue("username"))
 	password := r.FormValue("password")
 	params := extractOAuthParamsFromForm(r)
 	if !c.botOK(w, r, username) {
+		return
+	}
+
+	if c.cfg != nil && c.cfg.Security.DisablePasswords {
+		c.startPasswordless(w, r, username, params)
+		return
+	}
+
+	identifierFirst := c.cfg != nil && c.cfg.Security.IdentifierFirst
+	if identifierFirst && r.FormValue("login_step") != "password" {
+		c.continueFromIdentifier(w, r, username, params)
+		return
+	}
+
+	if existing, lookupErr := c.userSvc.FindByLogin(username); lookupErr == nil && existing.NeedsMigration() {
+		c.beginMigration(w, r, existing, params)
 		return
 	}
 
@@ -458,8 +513,11 @@ func (c *WebController) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		if existing, lookupErr := c.userSvc.FindByLogin(username); lookupErr == nil && c.account != nil {
 			c.account.Record(existing, r, false, false)
 		}
+		params["login_hint"] = username
 		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
-			"Error": "Invalid credentials",
+			"Error":       "Invalid credentials",
+			"LoginHint":   username,
+			"AskPassword": true,
 		})
 		return
 	}
@@ -467,11 +525,350 @@ func (c *WebController) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	c.finishLogin(w, r, user, params)
 }
 
+// continueFromIdentifier runs after the email step. A pending account with
+// no password goes straight to the email code. Everyone else is asked for
+// a password, including an unknown identifier, so the first screen does
+// not reveal which accounts exist.
+func (c *WebController) continueFromIdentifier(w http.ResponseWriter, r *http.Request, username string, params map[string]string) {
+	defer telemetry.Step("controller.WebController.continueFromIdentifier")()
+	if username == "" {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error":       "Enter your email.",
+			"AskPassword": false,
+		})
+		return
+	}
+	params["login_hint"] = username
+	if existing, err := c.userSvc.FindByLogin(username); err == nil && existing.NeedsMigration() {
+		c.beginMigration(w, r, existing, params)
+		return
+	}
+	c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+		"Error":       "",
+		"LoginHint":   username,
+		"AskPassword": true,
+	})
+}
+
+func (c *WebController) startPasswordless(w http.ResponseWriter, r *http.Request, username string, params map[string]string) {
+	defer telemetry.Step("controller.WebController.startPasswordless")()
+	mode := "otp"
+	if c.cfg != nil && c.cfg.Security.PasswordlessMode != "" {
+		mode = c.cfg.Security.PasswordlessMode
+	}
+	if username == "" {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": "Enter your email.",
+		})
+		return
+	}
+	params["login_hint"] = username
+	user, err := c.userSvc.FindByLogin(username)
+	canSend := err == nil && user != nil && !user.Disabled && strings.TrimSpace(user.Email) != "" && c.account != nil
+	if canSend {
+		var sendErr error
+		if mode == "link" {
+			sendErr = c.account.SendLoginLink(user, c.account.RequestIP(r), paramsQuery(params))
+		} else {
+			sendErr = c.account.SendLoginOTP(user, c.account.RequestIP(r))
+		}
+		if sendErr != nil {
+			msg := "We could not send the sign-in email. Try again."
+			if errors.Is(sendErr, service.ErrRateLimited) {
+				msg = "Too many codes. Try again later."
+			}
+			if errors.Is(sendErr, mailer.ErrDisabled) {
+				msg = "Sign-in email is not configured on this server."
+			}
+			c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+				"Error":     msg,
+				"LoginHint": username,
+			})
+			return
+		}
+	}
+	if mode == "link" {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error":     "",
+			"Status":    "If an account matches, a sign-in link is on its way.",
+			"LoginHint": username,
+		})
+		return
+	}
+	http.Redirect(w, r, "/login/otp?"+paramsQuery(params), http.StatusFound)
+}
+
+func (c *WebController) HandleLoginOTPPage(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleLoginOTPPage")()
+	params := extractOAuthParams(r)
+	c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+		"Error":     "",
+		"LoginHint": params["login_hint"],
+	})
+}
+
+func (c *WebController) HandleLoginOTP(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleLoginOTP")()
+	_ = r.ParseForm()
+	if !csrfOK(r) {
+		rejectCSRF(w)
+		return
+	}
+	params := extractOAuthParamsFromForm(r)
+	username := strings.TrimSpace(r.FormValue("username"))
+	if username == "" {
+		username = params["login_hint"]
+	}
+	user, err := c.userSvc.FindByLogin(username)
+	if err != nil || user == nil || user.Disabled || c.account == nil {
+		c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     "That code is not valid.",
+			"LoginHint": username,
+		})
+		return
+	}
+	if err := c.account.ConsumeLoginOTP(user.ID, r.FormValue("otp")); err != nil {
+		msg := "That code is not valid."
+		if errors.Is(err, service.ErrRateLimited) {
+			msg = "Too many attempts. Try again later."
+		}
+		c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     msg,
+			"LoginHint": username,
+		})
+		return
+	}
+	c.finishLogin(w, r, user, params)
+}
+
+func (c *WebController) HandleLoginOTPResend(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleLoginOTPResend")()
+	_ = r.ParseForm()
+	if !csrfOK(r) {
+		rejectCSRF(w)
+		return
+	}
+	params := extractOAuthParamsFromForm(r)
+	username := strings.TrimSpace(r.FormValue("username"))
+	user, err := c.userSvc.FindByLogin(username)
+	if err != nil || user == nil || user.Disabled || c.account == nil {
+		c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     "We could not send a new code.",
+			"LoginHint": username,
+		})
+		return
+	}
+	if err := c.account.SendLoginOTP(user, c.account.RequestIP(r)); err != nil {
+		msg := "We could not send a new code."
+		if errors.Is(err, service.ErrRateLimited) {
+			msg = "Too many codes. Try again later."
+		}
+		c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     msg,
+			"LoginHint": username,
+		})
+		return
+	}
+	c.renderPage(w, r, "login_otp.html", "Sign-in code", "Enter your code", params, map[string]any{
+		"Error":     "",
+		"Notice":    "We sent a new code.",
+		"LoginHint": username,
+	})
+}
+
+func (c *WebController) HandleLoginLink(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleLoginLink")()
+	params := extractOAuthParams(r)
+	if c.account == nil {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": "That sign-in link is not valid.",
+		})
+		return
+	}
+	userID, err := c.account.ConsumeLoginLink(r.URL.Query().Get("token"))
+	if err != nil {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": "That sign-in link is not valid.",
+		})
+		return
+	}
+	user, err := c.userSvc.GetUser(userID)
+	if err != nil || user == nil || user.Disabled {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": "That sign-in link is not valid.",
+		})
+		return
+	}
+	c.finishLogin(w, r, user, params)
+}
+
+func (c *WebController) beginMigration(w http.ResponseWriter, r *http.Request, user *models.User, params map[string]string) {
+	defer telemetry.Step("controller.WebController.beginMigration")()
+	if c.account == nil {
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": "We could not send the sign-in code. Try again.",
+		})
+		return
+	}
+	if err := c.account.SendMigrationOTP(user, c.account.RequestIP(r)); err != nil {
+		msg := "We could not send the sign-in code. Try again."
+		if errors.Is(err, service.ErrRateLimited) {
+			msg = "Too many codes. Try again later."
+		}
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error":     msg,
+			"LoginHint": user.Username,
+		})
+		return
+	}
+	params["login_hint"] = user.Username
+	http.Redirect(w, r, "/login/migrate?"+paramsQuery(params), http.StatusFound)
+}
+
+func (c *WebController) HandleMigrateOTPPage(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleMigrateOTPPage")()
+	params := extractOAuthParams(r)
+	c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+		"Error":     "",
+		"LoginHint": params["login_hint"],
+	})
+}
+
+func (c *WebController) HandleMigrateOTP(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleMigrateOTP")()
+	_ = r.ParseForm()
+	if !csrfOK(r) {
+		rejectCSRF(w)
+		return
+	}
+	params := extractOAuthParamsFromForm(r)
+	username := r.FormValue("username")
+	if username == "" {
+		username = params["login_hint"]
+	}
+	user, err := c.userSvc.FindByLogin(username)
+	if err != nil || !user.NeedsMigration() {
+		c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     "That code is not valid.",
+			"LoginHint": username,
+		})
+		return
+	}
+	if err := c.account.ConsumeMigrationOTP(user.ID, r.FormValue("otp")); err != nil {
+		msg := "That code is not valid."
+		if errors.Is(err, service.ErrRateLimited) {
+			msg = "Too many attempts. Try again later."
+		}
+		c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     msg,
+			"LoginHint": username,
+		})
+		return
+	}
+	if c.oauthHandler != nil {
+		c.oauthHandler.SetPasswordResetSession(w, r, user.ID, user.Username)
+	}
+	http.Redirect(w, r, "/login/migrate/password?"+paramsQuery(params), http.StatusFound)
+}
+
+func (c *WebController) HandleMigrateResend(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleMigrateResend")()
+	_ = r.ParseForm()
+	if !csrfOK(r) {
+		rejectCSRF(w)
+		return
+	}
+	params := extractOAuthParamsFromForm(r)
+	username := r.FormValue("username")
+	user, err := c.userSvc.FindByLogin(username)
+	if err != nil || user == nil || !user.NeedsMigration() || c.account == nil {
+		c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     "We could not send a new code.",
+			"LoginHint": username,
+		})
+		return
+	}
+	if err := c.account.SendMigrationOTP(user, c.account.RequestIP(r)); err != nil {
+		c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+			"Error":     "We could not send a new code.",
+			"LoginHint": username,
+		})
+		return
+	}
+	c.renderPage(w, r, "login_migrate.html", "Sign-in code", "Enter your code", params, map[string]any{
+		"Error":     "",
+		"Notice":    "We sent a new code.",
+		"LoginHint": username,
+	})
+}
+
+func (c *WebController) HandleMigratePasswordPage(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleMigratePasswordPage")()
+	params := extractOAuthParams(r)
+	session := c.getSession(r)
+	if session == nil || !session.PasswordPending {
+		http.Redirect(w, r, "/login?"+paramsQuery(params), http.StatusFound)
+		return
+	}
+	c.renderPage(w, r, "login_migrate_password.html", "Choose a password", "Choose a password", params, map[string]any{
+		"Error": "",
+	})
+}
+
+func (c *WebController) HandleMigratePassword(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleMigratePassword")()
+	_ = r.ParseForm()
+	if !csrfOK(r) {
+		rejectCSRF(w)
+		return
+	}
+	params := extractOAuthParamsFromForm(r)
+	session := c.getSession(r)
+	if session == nil || !session.PasswordPending {
+		http.Redirect(w, r, "/login?"+paramsQuery(params), http.StatusFound)
+		return
+	}
+	password := r.FormValue("password")
+	if password != r.FormValue("password_confirm") {
+		c.renderPage(w, r, "login_migrate_password.html", "Choose a password", "Choose a password", params, map[string]any{
+			"Error": "Those passwords do not match.",
+		})
+		return
+	}
+	if err := c.userSvc.SetPassword(session.UserID, password); err != nil {
+		msg := "Choose a different password."
+		var pe *service.PasswordError
+		if errors.As(err, &pe) {
+			msg = pe.Error()
+		}
+		c.renderPage(w, r, "login_migrate_password.html", "Choose a password", "Choose a password", params, map[string]any{
+			"Error": msg,
+		})
+		return
+	}
+	user, err := c.userSvc.GetUser(session.UserID)
+	if err != nil {
+		c.renderPage(w, r, "login_migrate_password.html", "Choose a password", "Choose a password", params, map[string]any{
+			"Error": "Choose a different password.",
+		})
+		return
+	}
+	if c.oauthHandler != nil {
+		c.oauthHandler.RevokeRequestSession(r)
+	}
+	c.finishLogin(w, r, user, params)
+}
+
 func (c *WebController) finishLogin(w http.ResponseWriter, r *http.Request, user *models.User, params map[string]string) {
 	defer telemetry.Step("controller.WebController.finishLogin")()
 	if c.cfg != nil && c.cfg.Security.MFA.Required && c.totpSvc != nil {
 		mfaEnabled, _ := c.totpSvc.IsMFAEnabled(user.ID)
-		c.oauthHandler.SetSessionRequest(w, r, user.ID, user.Username, false)
+		if err := c.oauthHandler.SetSessionRequest(w, r, user.ID, user.Username, false); err != nil {
+			c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+				"Error": "Could not create a session.",
+			})
+			return
+		}
 		if !mfaEnabled {
 			http.Redirect(w, r, "/mfa/enroll?"+paramsQuery(params), http.StatusFound)
 			return
@@ -485,7 +882,12 @@ func (c *WebController) finishLogin(w http.ResponseWriter, r *http.Request, user
 		c.account.Record(user, r, true, false)
 	}
 	if c.oauthHandler != nil {
-		c.oauthHandler.SetSessionRequest(w, r, user.ID, user.Username, true)
+		if err := c.oauthHandler.SetSessionRequest(w, r, user.ID, user.Username, true); err != nil {
+			c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+				"Error": "Could not create a session.",
+			})
+			return
+		}
 	}
 	c.redirectAfterLogin(w, r, params)
 }
@@ -523,17 +925,47 @@ func paramsQuery(params map[string]string) string {
 
 func (c *WebController) HandleSocialStart(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleSocialStart")()
+	setNoStore(w)
 	if c.social == nil {
 		http.NotFound(w, r)
 		return
 	}
-	authURL, err := c.social.Begin(r.Context(), chi.URLParam(r, "provider"), extractOAuthParams(r))
+	params := extractOAuthParams(r)
+	// Opt-in headless return: when the consumer app wants the browser handed
+	// back to its own page instead of flowing through Atrium HTML or the
+	// `/oauth/authorize` hop, it passes `envsync_return_to=<allowlisted URL>`
+	// on the start request. Reject unknown URLs here so a crafted link can't
+	// smuggle a redirect through our callback.
+	returnTo := strings.TrimSpace(r.URL.Query().Get(service.EnvsyncReturnParam))
+	if returnTo != "" {
+		if !c.social.ReturnToAllowed(returnTo) {
+			http.Error(w, "return_to is not allowed", http.StatusBadRequest)
+			return
+		}
+		params[service.EnvsyncReturnParam] = returnTo
+		// The callback can lose the state row (Back, Forward, reload). The
+		// cookie lets that browser return to the same allowlisted URL. It is
+		// not accepted as proof that the login succeeded.
+		c.setSocialFlowCookie(w, returnTo)
+	}
+	authURL, err := c.social.Begin(r.Context(), chi.URLParam(r, "provider"), params)
 	if errors.Is(err, service.ErrSocialProviderNotFound) {
+		// A consumer app that passed an allowlisted return_to must not be
+		// stranded on an Atrium 404 when the operator simply hasn't enabled
+		// the provider yet. Send the error back to the landing page.
+		if returnTo != "" {
+			c.socialReturnError(w, r, returnTo, "", chi.URLParam(r, "provider"), "provider_not_found")
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
 	if err != nil {
-		c.renderPage(w, r, "login.html", "Login", "Sign In", extractOAuthParams(r), map[string]any{
+		if returnTo != "" {
+			c.socialReturnError(w, r, returnTo, "", chi.URLParam(r, "provider"), "provider_unavailable")
+			return
+		}
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
 			"Error": "The identity provider is unavailable.",
 		})
 		return
@@ -543,40 +975,447 @@ func (c *WebController) HandleSocialStart(w http.ResponseWriter, r *http.Request
 
 func (c *WebController) HandleSocialCallback(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleSocialCallback")()
+	setNoStore(w)
 	if c.social == nil {
 		http.NotFound(w, r)
 		return
 	}
 	id := chi.URLParam(r, "provider")
-	result, err := c.social.Complete(r.Context(), id, r.URL.Query().Get("code"), r.URL.Query().Get("state"))
-	params := result.Params
+	// envsync_return_to on this request is ignored. The return URL comes from
+	// the consumed state row, the signed flow cookie, or social.hosted_auth_url.
+	upstreamErr := strings.TrimSpace(r.URL.Query().Get("error"))
+	pending, takeErr := c.social.TakeLogin(id, strings.TrimSpace(r.URL.Query().Get("state")))
+	params := pending.Params
 	if params == nil {
 		params = map[string]string{}
 	}
+
+	// Hosted MCP OAuth stores hosted_oauth_flow and also sets envsync_return_to
+	// to the hosted page. The one-time oauth_social code has to win over the
+	// social ticket return. A lost state has no flow id and uses the cancel
+	// path below.
+	if flowID := strings.TrimSpace(params["hosted_oauth_flow"]); flowID != "" && c.oauthHandler != nil && c.oauthHandler.HostedEnabled() {
+		c.finishHostedSocialFromPending(w, r, flowID, id, pending, takeErr)
+		return
+	}
+
+	// Classify the provider error before any code exchange. A disabled or
+	// unknown provider still resolves a return URL from state, the cookie, or
+	// the hosted auth URL so the browser is not left on Atrium's login page.
+	if !c.social.ProviderEnabled(id) || upstreamErr != "" || takeErr != nil {
+		code := service.SocialErrorInvalidState
+		switch {
+		case !c.social.ProviderEnabled(id):
+			code = "provider_not_found"
+		case upstreamErr == "access_denied":
+			code = service.SocialErrorCancelled
+		case upstreamErr != "":
+			code = service.SocialErrorProviderRejected
+		}
+		c.finishSocialCallbackError(w, r, params, id, service.SocialResult{}, code, false)
+		return
+	}
+
+	result, err := c.social.CompletePending(r.Context(), id, strings.TrimSpace(r.URL.Query().Get("code")), pending)
+	if result.Params == nil {
+		result.Params = params
+	}
+	if err != nil {
+		c.finishSocialCallbackError(w, r, result.Params, id, result, socialErrorCode(err), socialErrorBenign(err))
+		return
+	}
+	// Success stays bound to the return URL stored with this unused state.
+	// The flow cookie and hosted_auth_url are error destinations only.
+	returnTo := strings.TrimSpace(result.Params[service.EnvsyncReturnParam])
+	if c.social.ReturnToAllowed(returnTo) {
+		c.socialReturn(w, r, returnTo, id, result, "")
+		return
+	}
+	c.finishLogin(w, r, result.User, result.Params)
+}
+
+type socialReturnSource int
+
+const (
+	socialReturnNone socialReturnSource = iota
+	socialReturnState
+	socialReturnCookie
+	socialReturnHosted
+)
+
+// resolveSocialReturn picks an error destination. errorsOnly is false for a
+// successful login, which may use only the return URL stored in the state row.
+func (c *WebController) resolveSocialReturn(stored string, r *http.Request, errorsOnly bool) (string, socialReturnSource) {
+	if c == nil || c.social == nil {
+		return "", socialReturnNone
+	}
+	if c.social.ReturnToAllowed(stored) {
+		return stored, socialReturnState
+	}
+	if !errorsOnly {
+		return "", socialReturnNone
+	}
+	if got := c.socialFlowReturn(r); got != "" {
+		return got, socialReturnCookie
+	}
+	if got := c.social.HostedAuthURL(); got != "" {
+		return got, socialReturnHosted
+	}
+	return "", socialReturnNone
+}
+
+func (c *WebController) finishSocialCallbackError(w http.ResponseWriter, r *http.Request, params map[string]string, provider string, result service.SocialResult, code string, benign bool) {
+	defer telemetry.Step("controller.WebController.finishSocialCallbackError")()
+	if params == nil {
+		params = map[string]string{}
+	}
+	dest, source := c.resolveSocialReturn(strings.TrimSpace(params[service.EnvsyncReturnParam]), r, true)
+	if source == socialReturnNone || dest == "" {
+		if code == "provider_not_found" {
+			http.NotFound(w, r)
+			return
+		}
+		if code == "social_registration_disabled" {
+			writeHTMLStatus(w, http.StatusForbidden, "Social registration is disabled", "Social registration is disabled. Sign in with an existing account.")
+			return
+		}
+		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
+			"Error": socialPageError(code),
+		})
+		return
+	}
+	// Cookie and hosted_auth_url are fallbacks. They get an error ticket with
+	// an empty profile so a lost state cannot mint a user or carry identity.
+	if source != socialReturnState || !benign {
+		c.socialReturnError(w, r, dest, "", provider, code)
+		return
+	}
+	c.socialReturn(w, r, dest, provider, result, code)
+}
+
+func socialErrorCode(err error) string {
 	switch {
 	case errors.Is(err, service.ErrSocialProviderNotFound):
-		http.NotFound(w, r)
+		return "provider_not_found"
 	case errors.Is(err, service.ErrSocialRegistrationDisabled):
-		writeHTMLStatus(w, http.StatusForbidden, "Social registration is disabled", "Social registration is disabled. Sign in with an existing account.")
+		return "social_registration_disabled"
 	case errors.Is(err, service.ErrSocialEmailInUse):
-		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
-			"Error": "An account with this email already exists. Sign in with your password.",
-		})
+		return "email_in_use"
+	case errors.Is(err, service.ErrSocialEmailMissing):
+		return "email_missing"
 	case errors.Is(err, service.ErrSocialAccountDisabled):
-		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
-			"Error": "Invalid credentials",
-		})
+		return "account_disabled"
 	case errors.Is(err, service.ErrSocialState):
-		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
-			"Error": "Sign-in could not be completed. Try again.",
-		})
-	case err != nil:
-		c.renderPage(w, r, "login.html", "Login", "Sign In", params, map[string]any{
-			"Error": "The identity provider rejected the sign-in.",
-		})
+		return service.SocialErrorInvalidState
 	default:
-		c.finishLogin(w, r, result.User, params)
+		return service.SocialErrorProviderRejected
 	}
+}
+
+func socialErrorBenign(err error) bool {
+	return errors.Is(err, service.ErrSocialRegistrationDisabled) ||
+		errors.Is(err, service.ErrSocialEmailInUse) ||
+		errors.Is(err, service.ErrSocialEmailMissing)
+}
+
+func socialPageError(code string) string {
+	switch code {
+	case service.SocialErrorCancelled:
+		return "Sign-in was cancelled."
+	case "email_in_use":
+		return "An account with this email already exists. Sign in with your password."
+	case "email_missing":
+		return "Your provider didn't return a verified email. Sign in another way."
+	case "account_disabled":
+		return "Invalid credentials"
+	case service.SocialErrorInvalidState:
+		return "Sign-in could not be completed. Try again."
+	default:
+		return "The identity provider rejected the sign-in."
+	}
+}
+
+func (c *WebController) setSocialFlowCookie(w http.ResponseWriter, returnTo string) {
+	if c == nil || c.social == nil || w == nil {
+		return
+	}
+	value, err := c.social.SealFlow(returnTo, time.Now())
+	if err != nil || value == "" {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     service.SocialFlowCookie,
+		Value:    value,
+		Path:     "/login/social",
+		MaxAge:   int(service.SocialFlowTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (c *WebController) socialFlowReturn(r *http.Request) string {
+	if c == nil || c.social == nil || r == nil {
+		return ""
+	}
+	cookie, err := r.Cookie(service.SocialFlowCookie)
+	if err != nil || strings.TrimSpace(cookie.Value) == "" {
+		return ""
+	}
+	got, ok := c.social.OpenFlow(cookie.Value, time.Now())
+	if !ok {
+		return ""
+	}
+	return got
+}
+
+func (c *WebController) hostedAuthURL() string {
+	if c == nil || c.social == nil {
+		return ""
+	}
+	return c.social.HostedAuthURL()
+}
+
+func setNoStore(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+}
+
+// socialReturn issues a one-shot ticket carrying the social outcome and
+// 302s to the consumer app. `errorCode` is empty on success and set for
+// benign outcomes the app must still handle headlessly.
+//
+// A successful handoff for an account that still needs local MFA does not
+// issue the ticket and does not mark the session MFA-verified. The browser
+// finishes MFA first; the held return keeps envsync_return_to and the other
+// start parameters until that check succeeds.
+//
+// On success (errorCode == "" and a resolved user, MFA already satisfied) we
+// also establish an Atrium session before the redirect: the consumer app will
+// typically call `/oauth/authorize` next, and without a session that hop would
+// land on the login page even though the subject just authenticated via the
+// IdP. The cookie is set on the Atrium origin as part of this same response;
+// the browser carries it on the follow-up authorize request.
+func (c *WebController) socialReturn(w http.ResponseWriter, r *http.Request, returnTo, provider string, result service.SocialResult, errorCode string) {
+	defer telemetry.Step("controller.WebController.socialReturn")()
+	if errorCode == "" && result.User != nil {
+		needed, err := c.socialMFARequired(result.User)
+		if err != nil {
+			c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+			return
+		}
+		if needed {
+			c.challengeSocialMFA(w, r, returnTo, provider, result)
+			return
+		}
+	}
+	c.completeSocialReturn(w, r, returnTo, provider, result, errorCode, false)
+}
+
+// socialMFARequired reports whether this account must finish local MFA before
+// a headless social ticket is issued. The deployment flag covers accounts that
+// still have to enroll. An authenticator that is already enrolled also blocks
+// the ticket, including when the flag is off.
+func (c *WebController) socialMFARequired(user *models.User) (bool, error) {
+	defer telemetry.Step("controller.WebController.socialMFARequired")()
+	if c == nil || user == nil {
+		return false, nil
+	}
+	policy := c.cfg != nil && c.cfg.Security.MFA.Required
+	if c.totpSvc == nil {
+		if policy {
+			return false, fmt.Errorf("mfa unavailable")
+		}
+		return false, nil
+	}
+	enabled, err := c.totpSvc.IsMFAEnabled(user.ID)
+	if err != nil {
+		return false, err
+	}
+	return policy || enabled, nil
+}
+
+// challengeSocialMFA opens an unverified session and holds the headless return
+// until the TOTP check (or enrollment, when MFA is required and not set up)
+// succeeds. It does not issue a ticket.
+func (c *WebController) challengeSocialMFA(w http.ResponseWriter, r *http.Request, returnTo, provider string, result service.SocialResult) {
+	defer telemetry.Step("controller.WebController.challengeSocialMFA")()
+	if c == nil || c.oauthHandler == nil || c.social == nil || c.totpSvc == nil || result.User == nil {
+		c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+		return
+	}
+	sessionID, err := c.oauthHandler.StartBrowserSession(w, r, result.User.ID, result.User.Username, false)
+	if err != nil || sessionID == "" {
+		c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+		return
+	}
+	if err := c.social.HoldMFAReturn(sessionID, provider, result, returnTo); err != nil {
+		c.oauthHandler.RevokeSessionID(sessionID)
+		c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+		return
+	}
+	params := socialReturnParams(result.Params, returnTo)
+	enabled, err := c.totpSvc.IsMFAEnabled(result.User.ID)
+	if err != nil {
+		c.oauthHandler.RevokeSessionID(sessionID)
+		c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+		return
+	}
+	if !enabled {
+		http.Redirect(w, r, "/mfa/enroll?"+paramsQuery(params), http.StatusFound)
+		return
+	}
+	c.renderPage(w, r, "mfa.html", "Two-Factor Authentication", "Two-Factor Authentication", params, map[string]any{
+		"Error": "",
+	})
+}
+
+func socialReturnParams(params map[string]string, returnTo string) map[string]string {
+	out := map[string]string{}
+	for k, v := range params {
+		out[k] = v
+	}
+	if returnTo != "" {
+		out[service.EnvsyncReturnParam] = returnTo
+	}
+	return out
+}
+
+// completeSocialReturn issues the ticket and, on success, a session that is
+// already MFA-verified. Callers that still owe MFA use challengeSocialMFA.
+func (c *WebController) completeSocialReturn(w http.ResponseWriter, r *http.Request, returnTo, provider string, result service.SocialResult, errorCode string, mfa bool) {
+	defer telemetry.Step("controller.WebController.completeSocialReturn")()
+	if errorCode == "" && result.User != nil && c.oauthHandler != nil {
+		// A session failure here must not block the handoff — the consumer
+		// app can still start a fresh sign-in from the returned profile.
+		_ = c.oauthHandler.SetSessionRequest(w, r, result.User.ID, result.User.Username, true)
+		if c.account != nil {
+			c.account.Record(result.User, r, true, mfa)
+		}
+	}
+	ticket, err := c.social.IssueTicket(provider, result, errorCode, returnTo)
+	if err != nil {
+		http.Error(w, "could not issue ticket", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, appendTicket(returnTo, ticket), http.StatusFound)
+}
+
+// finishSocialHandoff issues the held headless ticket after MFA has succeeded.
+// It reports whether this session was waiting on that handoff.
+func (c *WebController) finishSocialHandoff(w http.ResponseWriter, r *http.Request, session *oauth.Session) bool {
+	defer telemetry.Step("controller.WebController.finishSocialHandoff")()
+	if c == nil || c.social == nil || session == nil || session.ID == "" {
+		return false
+	}
+	handoff, err := c.social.TakeMFAReturn(session.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		returnTo := handoff.ReturnTo
+		provider := handoff.Provider
+		if errors.Is(err, service.ErrSocialAccountDisabled) && returnTo != "" {
+			if c.oauthHandler != nil {
+				c.oauthHandler.RevokeSessionID(session.ID)
+			}
+			c.socialReturnError(w, r, returnTo, "", provider, "account_disabled")
+			return true
+		}
+		if returnTo != "" && c.social.ReturnToAllowed(returnTo) {
+			c.socialReturnError(w, r, returnTo, "", provider, "mfa_required")
+			return true
+		}
+		http.Error(w, "could not issue ticket", http.StatusInternalServerError)
+		return true
+	}
+	if !c.social.ReturnToAllowed(handoff.ReturnTo) {
+		http.Error(w, "return_to is not allowed", http.StatusBadRequest)
+		return true
+	}
+	c.completeSocialReturn(w, r, handoff.ReturnTo, handoff.Provider, handoff.Result, "", true)
+	return true
+}
+
+// socialReturnError bails out to the consumer app without a user payload.
+// Used for provider-not-found, state, upstream-rejected, etc. — outcomes
+// where Atrium has no verified identity to hand off.
+func (c *WebController) socialReturnError(w http.ResponseWriter, r *http.Request, returnTo, _unused, provider, errorCode string) {
+	defer telemetry.Step("controller.WebController.socialReturnError")()
+	if c == nil || c.social == nil || !c.social.ReturnToAllowed(returnTo) {
+		http.Error(w, "return_to is not allowed", http.StatusBadRequest)
+		return
+	}
+	// Empty result: this ticket never carries a user, even when the caller
+	// recovered the URL from the flow cookie or hosted_auth_url.
+	ticket, err := c.social.IssueTicket(provider, service.SocialResult{}, errorCode, returnTo)
+	if err != nil {
+		http.Redirect(w, r, appendNamedQuery(returnTo, "error", service.SocialErrorReturnFailed), http.StatusFound)
+		return
+	}
+	http.Redirect(w, r, appendTicket(returnTo, ticket), http.StatusFound)
+}
+
+func appendTicket(returnTo, ticket string) string {
+	return appendNamedQuery(returnTo, "ticket", ticket)
+}
+
+func appendNamedQuery(returnTo, key, value string) string {
+	sep := "?"
+	if strings.Contains(returnTo, "?") {
+		sep = "&"
+	}
+	return returnTo + sep + url.QueryEscape(key) + "=" + url.QueryEscape(value)
+}
+
+// HandleSocialTicketExchange trades the opaque code issued by the headless
+// social callback for the verified profile. Accepts form-encoded or JSON body
+// with field `ticket`. The ticket is single-use: a second call returns 404.
+// This endpoint never renders HTML; it is for consumer apps only.
+func (c *WebController) HandleSocialTicketExchange(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.HandleSocialTicketExchange")()
+	if c.social == nil {
+		http.NotFound(w, r)
+		return
+	}
+	var ticket string
+	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(contentType, "application/json") {
+		var body struct {
+			Ticket string `json:"ticket"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_body", "invalid ticket body")
+			return
+		}
+		ticket = strings.TrimSpace(body.Ticket)
+	} else {
+		_ = r.ParseForm()
+		ticket = strings.TrimSpace(r.FormValue("ticket"))
+	}
+	if ticket == "" {
+		writeError(w, http.StatusBadRequest, "ticket_missing", "ticket is required")
+		return
+	}
+	result, err := c.social.ExchangeTicket(ticket)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "ticket_not_found", "ticket is invalid, used, or expired")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"provider":       result.Provider,
+		"user_id":        result.UserID,
+		"subject":        result.Subject,
+		"email":          result.Email,
+		"email_verified": result.EmailVerified,
+		"given_name":     result.GivenName,
+		"family_name":    result.FamilyName,
+		"error_code":     result.ErrorCode,
+	})
 }
 
 func writeHTMLStatus(w http.ResponseWriter, status int, title, message string) {
@@ -592,9 +1431,14 @@ func writeHTMLStatus(w http.ResponseWriter, status int, title, message string) {
 
 func (c *WebController) HandleMFA(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleMFA")()
+	setNoStore(w)
 	_ = r.ParseForm()
 	if !csrfOK(r) {
 		rejectCSRF(w)
+		return
+	}
+	if strings.TrimSpace(r.FormValue("action")) == "cancel" {
+		c.cancelHostedMFA(w, r)
 		return
 	}
 	code := r.FormValue("code")
@@ -618,10 +1462,44 @@ func (c *WebController) HandleMFA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	c.oauthHandler.MarkSessionMFA(w, r)
+	if c.finishSocialHandoff(w, r, session) {
+		return
+	}
 	if user, lookupErr := c.userSvc.GetUser(session.UserID); lookupErr == nil && c.account != nil {
 		c.account.Record(user, r, true, true)
 	}
 	c.redirectAfterLogin(w, r, params)
+}
+
+// cancelHostedMFA revokes the pending browser session and returns to
+// social.hosted_auth_url. When that URL is unset the session stays, which is
+// the self-host MFA page. The redirect is an error ticket, never a login.
+func (c *WebController) cancelHostedMFA(w http.ResponseWriter, r *http.Request) {
+	defer telemetry.Step("controller.WebController.cancelHostedMFA")()
+	hosted := c.hostedAuthURL()
+	params := extractOAuthParamsFromForm(r)
+	if hosted == "" {
+		session := c.getSession(r)
+		if session == nil {
+			http.Redirect(w, r, "/login?"+r.Form.Encode(), http.StatusFound)
+			return
+		}
+		c.renderPage(w, r, "mfa.html", "Two-Factor Authentication", "Two-Factor Authentication", params, map[string]any{
+			"Error": "",
+		})
+		return
+	}
+	provider := ""
+	if session := c.getSession(r); session != nil && c.social != nil {
+		handoff, err := c.social.TakeMFAReturn(session.ID)
+		if err == nil || handoff.Provider != "" {
+			provider = handoff.Provider
+		}
+	}
+	if c.oauthHandler != nil {
+		c.oauthHandler.ClearSession(w, r)
+	}
+	c.socialReturnError(w, r, hosted, "", provider, service.SocialErrorCancelled)
 }
 
 // ──────────────────────────────────────────────
@@ -630,6 +1508,7 @@ func (c *WebController) HandleMFA(w http.ResponseWriter, r *http.Request) {
 
 func (c *WebController) HandleMFAEnrollPage(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleMFAEnrollPage")()
+	setNoStore(w)
 	session := c.getSession(r)
 	if session == nil || !session.Authenticated {
 		http.Redirect(w, r, "/login?"+r.URL.RawQuery, http.StatusFound)
@@ -657,6 +1536,7 @@ func (c *WebController) HandleMFAEnrollPage(w http.ResponseWriter, r *http.Reque
 
 func (c *WebController) HandleMFAEnrollVerify(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("controller.WebController.HandleMFAEnrollVerify")()
+	setNoStore(w)
 	_ = r.ParseForm()
 	if !csrfOK(r) {
 		rejectCSRF(w)
@@ -691,6 +1571,9 @@ func (c *WebController) HandleMFAEnrollVerify(w http.ResponseWriter, r *http.Req
 	}
 
 	c.oauthHandler.MarkSessionMFA(w, r)
+	if c.finishSocialHandoff(w, r, session) {
+		return
+	}
 	c.redirectAfterLogin(w, r, params)
 }
 
@@ -784,25 +1667,25 @@ func (c *WebController) HandleOrgSelectPage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	params := c.oauthParams(r, false)
-	needs, err := c.oauthHandler.NeedsOrgChoice(params["client_id"], session.UserID, params["organization"])
+	screen, err := c.oauthHandler.OrgScreen(params["client_id"], session.UserID, params["organization"], params["prompt"])
 	if err != nil {
-		c.renderOrganization(w, r, params, session.Username, nil, "Could not load organizations")
+		c.renderOrganization(w, r, params, session.Username, nil, "Could not load organizations", "", false)
 		return
 	}
-	if !needs {
+	if !screen.Show {
 		http.Redirect(w, r, c.buildAuthorizeURL(params), http.StatusFound)
 		return
 	}
 	orgs, err := c.oauthHandler.UserOrgs(session.UserID)
 	if err != nil {
-		c.renderOrganization(w, r, params, session.Username, nil, "Could not load organizations")
+		c.renderOrganization(w, r, params, session.Username, nil, "Could not load organizations", "", false)
 		return
 	}
-	if len(orgs) < 2 {
-		http.Redirect(w, r, c.buildAuthorizeURL(params), http.StatusFound)
-		return
+	selected := ""
+	if len(orgs) == 1 {
+		selected = orgs[0].ID
 	}
-	c.renderOrganization(w, r, params, session.Username, orgs, "")
+	c.renderOrganization(w, r, params, session.Username, orgs, "", selected, screen.Empty || len(orgs) == 0)
 }
 
 func (c *WebController) HandleOrgSelect(w http.ResponseWriter, r *http.Request) {
@@ -818,12 +1701,24 @@ func (c *WebController) HandleOrgSelect(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	params := extractOAuthParamsFromForm(r)
-	chosen := postedOrganization(r)
+	action := strings.TrimSpace(r.FormValue("action"))
+	if action == "" {
+		action = "continue"
+	}
 	orgs, err := c.oauthHandler.UserOrgs(session.UserID)
-	if err != nil {
-		c.renderOrganization(w, r, params, session.Username, orgs, "Could not load organizations")
+	if action == "cancel" || action == "deny" {
+		description := service.OrgCancelDescription
+		if err == nil && len(orgs) == 0 {
+			description = service.OrgEmptyDescription
+		}
+		c.redirectAccessDenied(w, r, params, description)
 		return
 	}
+	if err != nil {
+		c.renderOrganization(w, r, params, session.Username, orgs, "Could not load organizations", "", false)
+		return
+	}
+	chosen := postedOrganization(r)
 	var match *models.Organization
 	for _, org := range orgs {
 		if org.Slug == chosen || org.ID == chosen {
@@ -832,23 +1727,64 @@ func (c *WebController) HandleOrgSelect(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if match == nil {
-		c.renderOrganization(w, r, params, session.Username, orgs, "Choose an organization you belong to")
+		selected := ""
+		if len(orgs) == 1 {
+			selected = orgs[0].ID
+		}
+		c.renderOrganization(w, r, params, session.Username, orgs, "Choose an organization you belong to", selected, len(orgs) == 0)
 		return
 	}
-	params["organization"] = match.Slug
+	params["organization"] = match.ID
+	// The selector was shown. Drop select_account so authorize does not show it again.
+	params["prompt"] = stripPromptValue(params["prompt"], "select_account")
 	http.Redirect(w, r, c.buildAuthorizeURL(params), http.StatusFound)
 }
 
-func (c *WebController) renderOrganization(w http.ResponseWriter, r *http.Request, params map[string]string, username string, orgs []*models.Organization, message string) {
+func (c *WebController) renderOrganization(w http.ResponseWriter, r *http.Request, params map[string]string, username string, orgs []*models.Organization, message, selectedID string, showEmpty bool) {
 	defer telemetry.Step("controller.WebController.renderOrganization")()
 	if orgs == nil {
 		orgs = []*models.Organization{}
 	}
 	c.renderPage(w, r, "organization.html", "Organization", "Choose an organization", params, map[string]any{
-		"Username": username,
-		"Orgs":     orgs,
-		"Error":    message,
+		"Username":     username,
+		"Orgs":         orgs,
+		"Error":        message,
+		"SelectedID":   selectedID,
+		"Empty":        showEmpty,
+		"Single":       !showEmpty && len(orgs) == 1,
+		"EmptyMessage": service.OrgEmptyDescription,
+		"EmptyHelp":    service.OrgEmptyHelp,
 	})
+}
+
+func (c *WebController) redirectAccessDenied(w http.ResponseWriter, r *http.Request, params map[string]string, description string) {
+	defer telemetry.Step("controller.WebController.redirectAccessDenied")()
+	redirectURI := params["redirect_uri"]
+	state := params["state"]
+	if c.oauthHandler != nil && oauth.IsOutOfBandRedirect(redirectURI) && isValidRedirectURI(redirectURI, c.clientRedirects(params["client_id"])) {
+		c.oauthHandler.RenderOutOfBand(w, params["client_id"], "", state, "access_denied", description)
+		return
+	}
+	if isValidRedirectURI(redirectURI, c.clientRedirects(params["client_id"])) {
+		query := url.Values{}
+		query.Set("error", "access_denied")
+		query.Set("error_description", description)
+		if state != "" {
+			query.Set("state", state)
+		}
+		errorURL := redirectURI
+		if strings.Contains(errorURL, "?") {
+			errorURL += "&"
+		} else {
+			errorURL += "?"
+		}
+		errorURL += query.Encode()
+		if isValidRedirectURL(errorURL) {
+			http.Redirect(w, r, errorURL, http.StatusFound)
+			return
+		}
+	}
+	http.Error(w, "Invalid redirect_uri", http.StatusBadRequest)
 }
 
 // postedOrganization returns the last non-empty organization value.
@@ -901,7 +1837,7 @@ func (c *WebController) HandleConsentPage(w http.ResponseWriter, r *http.Request
 	}
 
 	// If PAR, fetch stored params and merge (scope, redirect_uri, etc. are in PAR, not URL)
-	if requestURI := params["request_uri"]; requestURI != "" {
+	if requestURI := params["request_uri"]; requestURI != "" && c.oauthHandler != nil {
 		if par, err := c.oauthHandler.GetPARParams(requestURI); err == nil {
 			for k, v := range par {
 				if params[k] == "" {
@@ -911,13 +1847,38 @@ func (c *WebController) HandleConsentPage(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	client := (*models.Client)(nil)
+	if c.oauthHandler != nil {
+		client = c.oauthHandler.ConsentClient(params["client_id"])
+	}
+	if service.UsesMCPConsentWizard(client) {
+		email := ""
+		username := session.Username
+		if c.userSvc != nil {
+			if user, err := c.userSvc.GetUser(session.UserID); err == nil && user != nil {
+				email = user.Email
+				if user.Username != "" {
+					username = user.Username
+				}
+			}
+		}
+		c.renderMCPConsent(w, r, params, username, email, client, mcpWizardState{Step: 1, Preset: service.MCPPresetMinimal, OrgID: params["organization"]})
+		return
+	}
 	actorName := ""
 	if id := params["requested_actor"]; id != "" && c.oauthHandler != nil {
 		actorName = c.oauthHandler.ClientName(id)
 	}
+	fields := strings.Fields(params["scope"])
+	var scopes []service.ConsentScope
+	if c.oauthHandler != nil {
+		scopes = c.oauthHandler.PresentScopes(params["client_id"], fields)
+	} else {
+		scopes = service.PresentConsentScopes(fields, nil, nil)
+	}
 	c.renderPage(w, r, "consent.html", "Authorize", "Authorize Access", params, map[string]any{
 		"Username":  session.Username,
-		"Scopes":    strings.Split(params["scope"], " "),
+		"Scopes":    scopes,
 		"ActorName": actorName,
 	})
 }
@@ -939,6 +1900,22 @@ func (c *WebController) HandleConsent(w http.ResponseWriter, r *http.Request) {
 	if session == nil || !session.Authenticated {
 		http.Redirect(w, r, "/login?"+r.Form.Encode(), http.StatusFound)
 		return
+	}
+
+	if requestURI := params["request_uri"]; requestURI != "" && c.oauthHandler != nil {
+		if par, err := c.oauthHandler.GetPARParams(requestURI); err == nil {
+			for k, v := range par {
+				if params[k] == "" {
+					params[k] = v
+				}
+			}
+		}
+	}
+	if c.oauthHandler != nil {
+		if client := c.oauthHandler.ConsentClient(params["client_id"]); service.UsesMCPConsentWizard(client) {
+			c.handleMCPWizard(w, r, params, client)
+			return
+		}
 	}
 
 	if action == "deny" {
@@ -979,13 +1956,24 @@ func (c *WebController) HandleConsent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Consent approved → persist consent
+	// Only the scopes the user accepted are stored and sent back to authorize.
 	clientID := params["client_id"]
-	scope := params["scope"]
-	if clientID != "" && scope != "" {
-		scopes := strings.Split(scope, " ")
-		_ = c.oauthHandler.SaveConsent(session.UserID, clientID, scopes)
+	requested := strings.Fields(params["scope"])
+	var granted []string
+	mark := false
+	if c.oauthHandler != nil {
+		granted, mark = c.oauthHandler.ChooseScopes(clientID, requested, r.PostForm["optional_scope"])
+	} else {
+		granted = service.GrantScopes(requested, r.PostForm["optional_scope"], nil)
 	}
+	if c.oauthHandler != nil && clientID != "" && len(requested) > 0 {
+		saved := append([]string{}, granted...)
+		if mark {
+			saved = service.WithScopeConsent(saved)
+		}
+		_ = c.oauthHandler.SaveConsent(session.UserID, clientID, saved)
+	}
+	params["scope"] = strings.Join(granted, " ")
 	if params["requested_actor"] != "" {
 		c.oauthHandler.GrantActorConsent(session.ID, clientID, params["requested_actor"])
 	}

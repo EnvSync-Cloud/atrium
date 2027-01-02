@@ -20,6 +20,7 @@ import (
 
 type DPoPService struct {
 	replay cache.Cache
+	maxAge time.Duration
 }
 
 type DPoPProof struct {
@@ -28,6 +29,12 @@ type DPoPProof struct {
 	HTU   string `json:"htu"`
 	ATH   string `json:"ath,omitempty"`
 	Nonce string `json:"nonce,omitempty"`
+	// DPoPJKT is the thumbprint of another key this proof authorizes.
+	// A refresh rotation puts the new key's thumbprint here on the current-key proof.
+	DPoPJKT string `json:"dpop_jkt,omitempty"`
+	// PrevJKT is the thumbprint of the key this proof is replacing.
+	// A refresh rotation puts the current key's thumbprint here on the new-key proof.
+	PrevJKT string `json:"prev_jkt,omitempty"`
 	// JKT is the thumbprint of the key that verified this proof. It is not a claim.
 	JKT string `json:"-"`
 }
@@ -52,6 +59,20 @@ func NewDPoPServiceWithCache(store cache.Cache) *DPoPService {
 		store = cache.NewMemory()
 	}
 	return &DPoPService{replay: store}
+}
+
+func (s *DPoPService) SetMaxAge(age time.Duration) {
+	if s == nil || age <= 0 {
+		return
+	}
+	s.maxAge = age
+}
+
+func (s *DPoPService) maxProofAge() time.Duration {
+	if s != nil && s.maxAge > 0 {
+		return s.maxAge
+	}
+	return 5 * time.Minute
 }
 
 // ValidateDPoPProof validates a DPoP proof JWT
@@ -87,10 +108,21 @@ func (s *DPoPService) ValidateDPoPProof(ctx context.Context, dpopHeader string, 
 	if err != nil {
 		return nil, fmt.Errorf("DPoP signature verification failed: %w", err)
 	}
+	typ, _ := token.Header["typ"].(string)
+	if typ != "dpop+jwt" {
+		return nil, fmt.Errorf("DPoP typ must be dpop+jwt")
+	}
 
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok || !token.Valid {
 		return nil, fmt.Errorf("invalid DPoP claims")
+	}
+	issued, err := claims.GetIssuedAt()
+	if err != nil || issued == nil {
+		return nil, fmt.Errorf("missing iat claim")
+	}
+	if time.Since(issued.Time) > s.maxProofAge() || issued.After(time.Now().Add(30*time.Second)) {
+		return nil, fmt.Errorf("DPoP proof is expired")
 	}
 
 	// Extract claims
@@ -98,6 +130,8 @@ func (s *DPoPService) ValidateDPoPProof(ctx context.Context, dpopHeader string, 
 	htu, _ := claims["htu"].(string)
 	jti, _ := claims["jti"].(string)
 	ath, _ := claims["ath"].(string)
+	dpopJKT, _ := claims["dpop_jkt"].(string)
+	prevJKT, _ := claims["prev_jkt"].(string)
 
 	// Validate required claims
 	if jti == "" {
@@ -143,16 +177,25 @@ func (s *DPoPService) ValidateDPoPProof(ctx context.Context, dpopHeader string, 
 	}
 
 	return &DPoPProof{
-		HTM: htm,
-		HTU: htu,
-		ATH: ath,
-		JKT: thumbprint,
+		HTM:     htm,
+		HTU:     htu,
+		ATH:     ath,
+		DPoPJKT: strings.TrimSpace(dpopJKT),
+		PrevJKT: strings.TrimSpace(prevJKT),
+		JKT:     thumbprint,
 	}, nil
 }
 
 // CreateDPoPProof creates a DPoP proof JWT
 func (s *DPoPService) CreateDPoPProof(key *ecdsa.PrivateKey, method string, uri string, accessToken string) (string, error) {
 	defer telemetry.Step("service.DPoPService.CreateDPoPProof")()
+	return s.CreateDPoPProofWithClaims(key, method, uri, accessToken, "", "")
+}
+
+// CreateDPoPProofWithClaims creates a DPoP proof with rotation claims.
+// dpopJKT authorizes that thumbprint. prevJKT names the key being replaced.
+func (s *DPoPService) CreateDPoPProofWithClaims(key *ecdsa.PrivateKey, method string, uri string, accessToken string, dpopJKT string, prevJKT string) (string, error) {
+	defer telemetry.Step("service.DPoPService.CreateDPoPProofWithClaims")()
 	jti, err := generateJTI()
 	if err != nil {
 		return "", fmt.Errorf("failed to generate jti: %w", err)
@@ -163,8 +206,10 @@ func (s *DPoPService) CreateDPoPProof(key *ecdsa.PrivateKey, method string, uri 
 			IssuedAt: jwt.NewNumericDate(time.Now()),
 			ID:       jti,
 		},
-		HTM: method,
-		HTU: uri,
+		HTM:     method,
+		HTU:     uri,
+		DPoPJKT: dpopJKT,
+		PrevJKT: prevJKT,
 	}
 
 	// Add access token hash if provided

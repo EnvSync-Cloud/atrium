@@ -150,6 +150,64 @@ async function restoreSessionCookies(page) {
   await page.context().addCookies(page._oauthCookies);
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Radio values are organization ids. Callers still name a slug or a name.
+async function checkOrganization(page, org) {
+  const radios = page.locator('input[type="radio"][name="organization"]');
+  const count = await radios.count();
+  for (let i = 0; i < count; i += 1) {
+    const radio = radios.nth(i);
+    if ((await radio.getAttribute("value")) === org) {
+      await radio.check();
+      return;
+    }
+  }
+  const named = page.getByRole("radio", {
+    name: new RegExp(`(^|\\s)${escapeRegExp(org)}(\\s|$)`, "i"),
+  });
+  try {
+    await named.check();
+  } catch (err) {
+    await failDump(page, err);
+  }
+}
+
+async function completeConsent(page, options) {
+  const wizardContinue = page.locator('button[value="continue"]');
+  if (await wizardContinue.count()) {
+    await wizardContinue.click();
+    await page.waitForSelector('button[value="authorize"], button[value="review"]', { timeout: 20000 });
+    const review = page.locator('button[value="review"]');
+    if (await review.count()) {
+      const radios = page.locator('input[type="radio"][name="organization"]');
+      if (await radios.count()) {
+        if (options && options.org) {
+          await checkOrganization(page, options.org);
+        } else {
+          await radios.first().check();
+        }
+      }
+      await review.click();
+      await page.waitForSelector('button[value="authorize"]', { timeout: 20000 });
+    }
+    const decision = options && options.consent && options.consent !== true ? options.consent : "authorize";
+    const button = decision === "deny" ? "cancel" : decision;
+    await Promise.all([
+      page.waitForURL(isCallback, { timeout: 20000 }),
+      page.locator(`button[value="${button}"]`).click(),
+    ]);
+    return;
+  }
+  const decision = (options && options.consent) || "approve";
+  await Promise.all([
+    page.waitForURL(isCallback, { timeout: 20000 }),
+    page.locator(`button[value="${decision}"]`).click(),
+  ]);
+}
+
 async function authorize(page, url, options) {
   await page.goto(url);
   if (page.url().includes("/login")) {
@@ -165,13 +223,13 @@ async function authorize(page, url, options) {
       throw new Error(`organization selector was not expected\nURL ${page.url()}`);
     }
     if (options && options.org) {
-      await page.locator(`input[name="organization"][value="${options.org}"]`).check();
+      await checkOrganization(page, options.org);
     } else {
-      await page.locator('input[name="organization"]').first().check();
+      await page.locator('input[type="radio"][name="organization"]').first().check();
     }
     await Promise.all([
       page.waitForURL((current) => !String(current).includes("/organization"), { timeout: 20000 }),
-      page.locator("button[type=submit]").click(),
+      page.getByRole("button", { name: "Continue", exact: true }).click(),
     ]);
     await waitForStep(page);
   }
@@ -180,12 +238,8 @@ async function authorize(page, url, options) {
       await options.onConsent(page);
     }
     page._oauthCookies = await page.context().cookies();
-    const decision = options.consent || "approve";
     try {
-      await Promise.all([
-        page.waitForURL(isCallback, { timeout: 20000 }),
-        page.locator(`button[value="${decision}"]`).click(),
-      ]);
+      await completeConsent(page, options);
     } catch (err) {
       await failDump(page, err);
     }

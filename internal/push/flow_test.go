@@ -30,7 +30,7 @@ func TestPushStaysOffAndDeviceGrantRemains(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("discovery %d", resp.StatusCode)
 	}
-	reg := postJSON(t, ts.URL+"/oauth/register", `{"client_name":"TV","redirect_uris":["https://tv.example/cb"],"grant_types":["urn:ietf:params:oauth:grant-type:device_code"],"token_endpoint_auth_method":"none"}`, "")
+	reg := postJSON(t, ts.URL+"/oauth/register", `{"client_name":"TV","redirect_uris":["http://127.0.0.1/cb"],"grant_types":["urn:ietf:params:oauth:grant-type:device_code"],"token_endpoint_auth_method":"none"}`, "")
 	if reg.Status != http.StatusCreated {
 		t.Fatalf("register %d %s", reg.Status, reg.Body)
 	}

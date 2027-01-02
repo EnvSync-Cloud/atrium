@@ -1,7 +1,6 @@
 package oauth
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -72,8 +71,17 @@ func (h *Handler) handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_scope", "Scope is not allowed")
 		return
 	}
+	scopes, err = h.narrowScopes(subjectTokenInfo.UserID, subjectTokenInfo.OrgID, subjectTokenInfo.ClientID, scopes)
+	if err != nil {
+		writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to resolve scopes")
+		return
+	}
+	if len(scopes) == 0 {
+		writeTokenError(w, http.StatusBadRequest, "invalid_scope", "Scope is not allowed")
+		return
+	}
 
-	accessToken, err := h.issueAccessToken(r.Context(), clientID, subjectTokenInfo.UserID, strings.Join(scopes, " "), tokenType)
+	accessToken, err := h.issueAccessToken(r.Context(), clientID, subjectTokenInfo.UserID, strings.Join(scopes, " "), tokenType, dpopJKT)
 	if err != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to generate access token")
 		return
@@ -89,15 +97,14 @@ func (h *Handler) handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt: time.Now().Add(h.cfg.Security.AccessTokenLifetime),
 	}
 
+	h.stampCert(r, accessTok)
 	if err := h.tokenRepo.SaveAccessToken(accessTok); err != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", "Failed to save access token")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token":      accessToken,
 		"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
 		"token_type":        tokenType,
@@ -149,10 +156,8 @@ func writeGrantError(w http.ResponseWriter, err error) {
 
 func writeIDJAG(w http.ResponseWriter, token, scope string, expiresIn int) {
 	defer telemetry.Step("oauth.writeIDJAG")()
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
-	w.WriteHeader(http.StatusOK)
 	body := map[string]any{
 		"access_token":      token,
 		"issued_token_type": config.XAAIDJAGTokenType,
@@ -162,5 +167,5 @@ func writeIDJAG(w http.ResponseWriter, token, scope string, expiresIn int) {
 	if scope != "" {
 		body["scope"] = scope
 	}
-	_ = json.NewEncoder(w).Encode(body)
+	writeJSON(w, http.StatusOK, body)
 }

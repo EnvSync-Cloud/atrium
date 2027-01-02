@@ -3,17 +3,21 @@ package oidc
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/bravo68web/atrium/internal/cache"
 	"github.com/bravo68web/atrium/internal/config"
@@ -34,6 +38,17 @@ type Handler struct {
 	checkDPoP   func(ctx context.Context, header, method, uri, accessToken string) (string, error)
 	fetchSector func(ctx context.Context, rawURL string) ([]byte, error)
 	sectorCache cache.Cache
+
+	docMu           sync.Mutex
+	jwksBody        cachedDoc
+	discoveryBody   cachedDoc
+	jwksFlight      singleflight.Group
+	discoveryFlight singleflight.Group
+}
+
+type cachedDoc struct {
+	key  string
+	body []byte
 }
 
 func (h *Handler) SetDPoPCheck(fn func(ctx context.Context, header, method, uri, accessToken string) (string, error)) {
@@ -44,9 +59,10 @@ func (h *Handler) SetDPoPCheck(fn func(ctx context.Context, header, method, uri,
 }
 
 type KeySet struct {
-	mu   sync.RWMutex
-	db   database.SQL
-	keys []storedKey
+	mu    sync.RWMutex
+	db    database.SQL
+	keys  []storedKey
+	epoch atomic.Uint64
 }
 
 type JWK struct {
@@ -90,6 +106,51 @@ func NewHandler(db *database.DB, cfg *config.Config) (*Handler, error) {
 	return h, nil
 }
 
+func (h *Handler) orgRole(orgID, userID string) string {
+	defer telemetry.Step("oidc.Handler.orgRole")()
+	if h == nil || h.orgs == nil || orgID == "" || userID == "" {
+		return ""
+	}
+	role, err := h.orgs.MemberRole(orgID, userID)
+	if err != nil {
+		return ""
+	}
+	return role
+}
+
+func (h *Handler) OrgRole(orgID, userID string) string {
+	defer telemetry.Step("oidc.Handler.OrgRole")()
+	return h.orgRole(orgID, userID)
+}
+
+// orgStillGranted reports whether an access token's organization is still
+// granted. slug and role come from the same query. Tokens with no organization
+// stay valid. A stored token that was already revoked is rejected earlier.
+// The result is not cached: membership and deletion must show up immediately.
+func (h *Handler) orgStillGranted(orgID, userID string) (slug, role string, ok bool) {
+	defer telemetry.Step("oidc.Handler.orgStillGranted")()
+	if h == nil || h.orgs == nil || orgID == "" {
+		return "", "", true
+	}
+	grant, err := h.orgs.VisibleMembership(orgID, userID)
+	if err != nil || !grant.Exists || (userID != "" && !grant.Member) {
+		return "", "", false
+	}
+	if grant.Member {
+		role = grant.Role
+	}
+	return grant.Slug, role, true
+}
+
+// TokenHash is the OIDC at_hash and c_hash value: the left half of SHA-256, base64url.
+func TokenHash(value string) string {
+	if value == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(value))
+	return base64.RawURLEncoding.EncodeToString(sum[:len(sum)/2])
+}
+
 func generateKid() string {
 	defer telemetry.Step("oidc.generateKid")()
 	b := make([]byte, 16)
@@ -105,6 +166,8 @@ type IDTokenClaims struct {
 	Nonce             string `json:"nonce,omitempty"`
 	AuthTime          int64  `json:"auth_time,omitempty"`
 	AtHash            string `json:"at_hash,omitempty"`
+	CHash             string `json:"c_hash,omitempty"`
+	Azp               string `json:"azp,omitempty"`
 	Name              string `json:"name,omitempty"`
 	GivenName         string `json:"given_name,omitempty"`
 	FamilyName        string `json:"family_name,omitempty"`
@@ -116,13 +179,16 @@ type IDTokenClaims struct {
 	Sub               string `json:"sub"`
 	OrgID             string `json:"org_id,omitempty"`
 	OrgSlug           string `json:"org_slug,omitempty"`
+	OrgRole           string `json:"org_role,omitempty"`
 }
 
 type IDTokenExtra struct {
-	SID      string
-	AuthTime time.Time
-	OrgID    string
-	OrgSlug  string
+	SID         string
+	AuthTime    time.Time
+	OrgID       string
+	OrgSlug     string
+	AccessToken string
+	Code        string
 }
 
 func (h *Handler) CreateIDToken(ctx context.Context, clientID, userID, nonce string, scopes []string, extra ...IDTokenExtra) (string, error) {
@@ -157,7 +223,7 @@ func (h *Handler) CreateIDTokenWithES256(ctx context.Context, clientID, userID, 
 // The profile is RFC 9068: typ at+jwt, aud is the resource or the issuer,
 // and client_id plus azp name the client. Callers still store the compact
 // token so revocation and UserInfo keep working.
-func (h *Handler) CreateAccessTokenJWT(ctx context.Context, clientID, userID, scope, _ string, lifetime time.Duration, orgID, orgSlug, resource, actor string) (string, error) {
+func (h *Handler) CreateAccessTokenJWT(ctx context.Context, clientID, userID, scope, _ string, lifetime time.Duration, orgID, orgSlug, resource, actor string, extra map[string]any) (string, error) {
 	defer telemetry.Step("oidc.Handler.CreateAccessTokenJWT")()
 	if h == nil || h.keySet == nil {
 		return "", fmt.Errorf("signing keys are not loaded")
@@ -195,8 +261,17 @@ func (h *Handler) CreateAccessTokenJWT(ctx context.Context, clientID, userID, sc
 	if orgSlug != "" {
 		claims["org_slug"] = orgSlug
 	}
+	if role := h.orgRole(orgID, userID); role != "" {
+		claims["org_role"] = role
+	}
 	if actor != "" {
 		claims["act"] = map[string]string{"sub": actor}
+	}
+	for name, value := range extra {
+		if _, exists := claims[name]; exists {
+			continue
+		}
+		claims[name] = value
 	}
 	key, kid := h.keySet.GetRSAKey()
 	if key == nil {
@@ -211,8 +286,34 @@ func (h *Handler) CreateAccessTokenJWT(ctx context.Context, clientID, userID, sc
 // AccessTokenSubject verifies an access token this server signed and returns sub.
 func (h *Handler) AccessTokenSubject(raw string) (string, error) {
 	defer telemetry.Step("oidc.Handler.AccessTokenSubject")()
+	claims, err := h.parseAccessToken(raw)
+	if err != nil {
+		return "", err
+	}
+	sub, _ := claims["sub"].(string)
+	if sub == "" {
+		return "", fmt.Errorf("invalid access token")
+	}
+	return sub, nil
+}
+
+// AccessTokenJTI verifies an access token this server signed and returns jti.
+func (h *Handler) AccessTokenJTI(raw string) (string, error) {
+	defer telemetry.Step("oidc.Handler.AccessTokenJTI")()
+	claims, err := h.parseAccessToken(raw)
+	if err != nil {
+		return "", err
+	}
+	jti, _ := claims["jti"].(string)
+	if jti == "" {
+		return "", fmt.Errorf("invalid access token")
+	}
+	return jti, nil
+}
+
+func (h *Handler) parseAccessToken(raw string) (jwt.MapClaims, error) {
 	if h == nil || h.keySet == nil {
-		return "", fmt.Errorf("signing keys are not loaded")
+		return nil, fmt.Errorf("signing keys are not loaded")
 	}
 	claims := jwt.MapClaims{}
 	token, err := jwt.ParseWithClaims(raw, claims, func(t *jwt.Token) (any, error) {
@@ -226,17 +327,40 @@ func (h *Handler) AccessTokenSubject(raw string) (string, error) {
 		return nil, fmt.Errorf("unknown signing key")
 	})
 	if err != nil || token == nil || !token.Valid {
-		return "", fmt.Errorf("invalid access token")
+		return nil, fmt.Errorf("invalid access token")
 	}
 	iss, _ := claims["iss"].(string)
 	if iss != h.issuer() {
-		return "", fmt.Errorf("invalid access token")
+		return nil, fmt.Errorf("invalid access token")
 	}
-	sub, _ := claims["sub"].(string)
-	if sub == "" {
-		return "", fmt.Errorf("invalid access token")
+	return claims, nil
+}
+
+// SetClients shares the process client repository so a secret or redirect
+// update drops the cache the authorize and userinfo paths both read.
+func (h *Handler) SetClients(clients *repository.ClientRepository) {
+	defer telemetry.Step("oidc.Handler.SetClients")()
+	if h == nil || clients == nil {
+		return
 	}
-	return sub, nil
+	h.clients = clients
+	h.docMu.Lock()
+	h.jwksBody = cachedDoc{}
+	h.docMu.Unlock()
+}
+
+// SetDataKey decrypts client secrets read by this handler.
+func (h *Handler) SetDataKey(key []byte) {
+	if h != nil && h.clients != nil {
+		h.clients.SetKey(key)
+	}
+}
+
+// UseTokenVerifier makes JWT access-token lookups on this handler verify the signature.
+func (h *Handler) UseTokenVerifier() {
+	if h != nil && h.tokens != nil {
+		h.tokens.SetAccessVerifier(h.AccessTokenJTI)
+	}
 }
 
 func signIDToken(method jwt.SigningMethod, kid string, key any, claims jwt.Claims) (string, error) {
@@ -270,6 +394,7 @@ func (h *Handler) identityClaims(ctx context.Context, clientID, userID, nonce st
 			"iss": h.issuer(),
 			"sub": sub,
 			"aud": clientID,
+			"azp": clientID,
 			"exp": now.Add(time.Hour).Unix(),
 			"iat": now.Unix(),
 			"nbf": now.Unix(),
@@ -289,7 +414,16 @@ func (h *Handler) identityClaims(ctx context.Context, clientID, userID, nonce st
 		if ex.OrgSlug != "" {
 			claims["org_slug"] = ex.OrgSlug
 		}
-		for key, value := range applyClaimMappings(mappings, user, scopes) {
+		if role := h.orgRole(ex.OrgID, userID); role != "" {
+			claims["org_role"] = role
+		}
+		if hash := TokenHash(ex.AccessToken); hash != "" {
+			claims["at_hash"] = hash
+		}
+		if hash := TokenHash(ex.Code); hash != "" {
+			claims["c_hash"] = hash
+		}
+		for key, value := range applyClaimMappings(mappings, sub, user, scopes) {
 			claims[key] = value
 		}
 		return claims, nil
@@ -309,6 +443,10 @@ func (h *Handler) identityClaims(ctx context.Context, clientID, userID, nonce st
 		SID:     ex.SID,
 		OrgID:   ex.OrgID,
 		OrgSlug: ex.OrgSlug,
+		OrgRole: h.orgRole(ex.OrgID, userID),
+		AtHash:  TokenHash(ex.AccessToken),
+		CHash:   TokenHash(ex.Code),
+		Azp:     clientID,
 	}
 	if !ex.AuthTime.IsZero() {
 		claims.AuthTime = ex.AuthTime.Unix()
@@ -332,18 +470,37 @@ func (h *Handler) identityClaims(ctx context.Context, clientID, userID, nonce st
 
 func (h *Handler) HandleJWKS(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("oidc.Handler.HandleJWKS")()
-	jwks := h.keySet.ToJWKS()
+	body, err := h.jwksJSON()
+	if err != nil {
+		http.Error(w, "jwks", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "max-age=3600")
-	_ = json.NewEncoder(w).Encode(jwks)
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
 }
 
 func (h *Handler) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("oidc.Handler.HandleUserInfo")()
 	scheme, tokenString := splitAuth(r.Header.Get("Authorization"))
+	fromQuery := false
+	if tokenString == "" {
+		tokenString = r.URL.Query().Get("access_token")
+		fromQuery = tokenString != ""
+		if fromQuery && r.Header.Get("DPoP") != "" {
+			scheme = "DPoP"
+		} else if fromQuery {
+			scheme = "Bearer"
+		}
+	}
 	if tokenString == "" {
 		writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "Authorization header required")
 		return
+	}
+	if fromQuery {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
 	}
 
 	if h.tokens == nil {
@@ -360,9 +517,28 @@ func (h *Handler) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 		writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "Token expired or revoked")
 		return
 	}
-
-	if !h.userInfoDPoP(w, r, at, scheme) {
+	orgSlug, orgRole, orgOK := h.orgStillGranted(at.OrgID, at.UserID)
+	if !orgOK {
+		writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "organization is not available")
 		return
+	}
+
+	dpopOK := h.userInfoDPoP(w, r, at, scheme)
+	if !dpopOK {
+		return
+	}
+	// A valid DPoP proof already constrains the sender. The certificate
+	// is required only when the token is not presented with that proof.
+	if at.CertThumbprint != "" && !strings.EqualFold(scheme, "DPoP") {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "client certificate required")
+			return
+		}
+		sum := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
+		if base64.RawURLEncoding.EncodeToString(sum[:]) != at.CertThumbprint {
+			writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "client certificate mismatch")
+			return
+		}
 	}
 
 	if h.users == nil {
@@ -385,10 +561,11 @@ func (h *Handler) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if at.OrgID != "" {
 		response["org_id"] = at.OrgID
-		if h.orgs != nil {
-			if org, err := h.orgs.Get(at.OrgID); err == nil && org != nil && org.Slug != "" {
-				response["org_slug"] = org.Slug
-			}
+		if orgSlug != "" {
+			response["org_slug"] = orgSlug
+		}
+		if orgRole != "" {
+			response["org_role"] = orgRole
 		}
 	}
 	mappings := []config.ClaimMapping{}
@@ -396,7 +573,7 @@ func (h *Handler) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 		mappings = h.cfg.OIDC.ClaimMappings
 	}
 	if len(mappings) > 0 {
-		for key, value := range applyClaimMappings(mappings, user, at.Scopes) {
+		for key, value := range applyClaimMappings(mappings, sub, user, at.Scopes) {
 			response[key] = value
 		}
 	} else {
@@ -427,11 +604,11 @@ func (h *Handler) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if encrypted {
 		w.Header().Set("Content-Type", "application/jwt")
+		w.Header().Set("Content-Length", strconv.Itoa(len(sealed)))
 		_, _ = io.WriteString(w, sealed)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(response)
+	writeJSONValue(w, response)
 }
 
 func splitAuth(header string) (string, string) {
@@ -485,68 +662,11 @@ func (h *Handler) userInfoDPoP(w http.ResponseWriter, r *http.Request, at *model
 
 func (h *Handler) HandleDiscovery(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("oidc.Handler.HandleDiscovery")()
-	issuer := h.cfg.Security.Issuer
-	if issuer == "" {
-		issuer = fmt.Sprintf("http://localhost:%d", h.cfg.Server.Port)
-	}
-
-	discovery := map[string]interface{}{
-		"issuer":                                           issuer,
-		"authorization_endpoint":                           issuer + "/oauth/authorize",
-		"token_endpoint":                                   issuer + "/oauth/token",
-		"userinfo_endpoint":                                issuer + "/oidc/userinfo",
-		"jwks_uri":                                         issuer + "/oidc/jwks",
-		"registration_endpoint":                            issuer + "/oauth/register",
-		"revocation_endpoint":                              issuer + "/oauth/revoke",
-		"introspection_endpoint":                           issuer + "/oauth/introspect",
-		"device_authorization_endpoint":                    issuer + "/oauth/device",
-		"pushed_authorization_request_endpoint":            issuer + "/oauth/par",
-		"backchannel_authentication_endpoint":              issuer + "/oauth/bc-authorize",
-		"scopes_supported":                                 h.cfg.OIDC.SupportedScopes,
-		"response_types_supported":                         []string{"code", "token", "id_token", "code id_token", "code token", "code id_token token", "none"},
-		"response_modes_supported":                         []string{"query", "fragment", "form_post"},
-		"grant_types_supported":                            discoveryGrants(h.cfg),
-		"token_endpoint_auth_methods_supported":            h.cfg.OIDC.SupportedAuthMethods,
-		"token_endpoint_auth_signing_alg_values_supported": []string{"RS256", "ES256"},
-		"subject_types_supported":                          []string{"public", "pairwise"},
-		"id_token_signing_alg_values_supported":            []string{"RS256", "ES256"},
-		"id_token_encryption_alg_values_supported":         []string{encAlgRSAOAEP256},
-		"id_token_encryption_enc_values_supported":         []string{encA256GCM},
-		"userinfo_encryption_alg_values_supported":         []string{encAlgRSAOAEP256},
-		"userinfo_encryption_enc_values_supported":         []string{encA256GCM},
-		"code_challenge_methods_supported":                 []string{"S256", "plain"},
-		"claims_supported":                                 h.cfg.OIDC.SupportedClaims,
-		"claims_parameter_supported":                       true,
-		"request_parameter_supported":                      true,
-		"request_uri_parameter_supported":                  true,
-		"request_object_signing_alg_values_supported":      []string{"RS256", "ES256", "none"},
-		"require_pushed_authorization_requests":            false,
-		"backchannel_token_delivery_modes_supported":       []string{"poll"},
-		"backchannel_user_code_parameter_supported":        false,
-		"tls_client_certificate_bound_access_tokens":       h.cfg.Security.MTLS.CertBinding,
-		"dpop_signing_alg_values_supported":                []string{"ES256", "RS256"},
-		"authorization_response_iss_parameter_supported":   true,
-		"end_session_endpoint":                             issuer + "/oauth/logout",
-		"backchannel_logout_supported":                     true,
-		"backchannel_logout_session_supported":             true,
-	}
-
-	if h.cfg.XAA.Enabled {
-		discovery["authorization_grant_profiles_supported"] = []string{config.XAAIDJAGProfile}
-	}
-
-	// Add mTLS endpoint aliases if mTLS is enabled
-	if h.cfg.Security.MTLS.Enabled && h.cfg.Server.TLS.Enabled {
-		mtlsIssuer := fmt.Sprintf("https://localhost:%d", h.cfg.Server.Port)
-		discovery["mtls_endpoint_aliases"] = map[string]string{
-			"token_endpoint":         mtlsIssuer + "/oauth/token",
-			"revocation_endpoint":    mtlsIssuer + "/oauth/revoke",
-			"introspection_endpoint": mtlsIssuer + "/oauth/introspect",
-		}
-	}
-
+	body := h.discoveryJSON()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(discovery)
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
 }
 
 func (h *Handler) HandleASMetadata(w http.ResponseWriter, r *http.Request) {

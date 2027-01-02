@@ -51,7 +51,7 @@ func (s *GrantService) List(userID string) ([]GrantedApp, error) {
 			ClientID:  row.ClientID,
 			Name:      name,
 			Initial:   firstLetter(name),
-			Scopes:    row.Scopes,
+			Scopes:    PublicScopes(row.Scopes),
 			GrantedAt: row.GrantedAt,
 		})
 	}

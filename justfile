@@ -6,15 +6,23 @@ ldflags := '-s -w -X github.com/bravo68web/atrium/internal/version.Version=dev -
 default:
     @just --list
 
-# Build all binaries. Rebuild after editing internal/hashalgo/algo.go.
-build:
-    go build -trimpath -ldflags="{{ldflags}}" -o bin/atrium ./cmd/atrium
+# Build the operator console into internal/dashboard/dist.
+build-ui:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd frontend
+    corepack pnpm install --frozen-lockfile
+    corepack pnpm build
+
+# Build all binaries. The server embeds the console. Rebuild after editing internal/hashalgo/algo.go.
+build: build-ui
+    go build -tags embed -trimpath -ldflags="{{ldflags}}" -o bin/atrium ./cmd/atrium
     go build -trimpath -ldflags="{{ldflags}}" -o bin/atrium-cli ./cmd/atrium-cli
     go build -trimpath -ldflags="{{ldflags}}" -o bin/atrium-mobile ./cmd/atrium-mobile
 
 # Build server only
-build-server:
-    go build -trimpath -ldflags="{{ldflags}}" -o bin/atrium ./cmd/atrium
+build-server: build-ui
+    go build -tags embed -trimpath -ldflags="{{ldflags}}" -o bin/atrium ./cmd/atrium
 
 # Build CLI only
 build-cli:
@@ -25,11 +33,11 @@ build-mobile:
     go build -trimpath -ldflags="{{ldflags}}" -o bin/atrium-mobile ./cmd/atrium-mobile
 
 # Run the server from the project root. Loads config.yaml and recompiles algo.go.
-run:
-    go run -trimpath -ldflags="{{ldflags}}" cmd/atrium/main.go
+run: build-ui
+    go run -tags embed -trimpath -ldflags="{{ldflags}}" cmd/atrium/main.go
 
-# Run the server with hot reload (requires air)
-dev:
+# Run the server with hot reload (requires air). The console assets are built once first.
+dev: build-ui
     air
 
 # Run tests
@@ -94,7 +102,7 @@ logs:
 
 # Docker build
 docker-build:
-    docker build -t atrium .
+    docker buildx build --attest type=provenance,mode=max --attest type=sbom --load -t atrium .
 
 # Docker run
 docker-run:
@@ -130,7 +138,7 @@ test-flow:
     echo "=== Register client ==="
     CLIENT=$(curl -s -X POST http://localhost:8080/oauth/register \
       -H "Content-Type: application/json" \
-      -d '{"client_name":"Test","redirect_uris":["https://example.com/cb"],"grant_types":["authorization_code","client_credentials"],"scope":"openid profile"}')
+      -d '{"client_name":"Test","redirect_uris":["http://127.0.0.1/cb"],"grant_types":["authorization_code","client_credentials"],"token_endpoint_auth_method":"none","scope":"openid profile"}')
     CLIENT_ID=$(echo $CLIENT | grep -o '"client_id":"[^"]*"' | cut -d'"' -f4)
     CLIENT_SECRET=$(echo $CLIENT | grep -o '"client_secret":"[^"]*"' | cut -d'"' -f4)
     echo "Client: $CLIENT_ID"

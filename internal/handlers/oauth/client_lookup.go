@@ -7,7 +7,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/bravo68web/atrium/internal/models"
@@ -103,12 +102,14 @@ func (h *Handler) gateDCR(client *models.Client) (string, string) {
 
 func isCIMDURL(id string) bool {
 	defer telemetry.Step("oauth.isCIMDURL")()
-	parsed, err := url.Parse(id)
-	return err == nil && parsed.Scheme == "https" && parsed.Host != ""
+	return service.IsCIMDURL(id)
 }
 
 func (h *Handler) resolveCIMD(ctx context.Context, clientID, redirectURI string) (*models.Client, string, string) {
 	defer telemetry.Step("oauth.Handler.resolveCIMD")()
+	if _, err := service.ParseCIMDURL(clientID); err != nil {
+		return nil, "invalid_client", err.Error()
+	}
 	if h.cfg == nil || !h.cfg.Registration.CIMDEnabled {
 		return nil, "invalid_client", "Client ID metadata documents are disabled"
 	}
@@ -116,12 +117,15 @@ func (h *Handler) resolveCIMD(ctx context.Context, clientID, redirectURI string)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, "server_error", "Failed to load client"
 	}
-	if err == nil && existing != nil && !existing.CIMDEnabled {
+	if existing != nil && !cimdRegistered(existing) {
+		return nil, "invalid_client", "Client ID metadata document cannot replace this client"
+	}
+	if existing != nil && !existing.CIMDEnabled {
 		return nil, "invalid_client", "Client ID metadata document is disabled"
 	}
 	if cached, ok := h.cimdGet(ctx, clientID); ok {
-		if redirectURI != "" && !containsString(cached.RedirectURIs, redirectURI) {
-			return nil, "invalid_request", "redirect_uri is not listed in the client metadata"
+		if code, desc := gateCIMDRedirect(cached, redirectURI); code != "" {
+			return nil, code, desc
 		}
 		return cached, "", ""
 	}
@@ -135,10 +139,10 @@ func (h *Handler) resolveCIMD(ctx context.Context, clientID, redirectURI string)
 	if doc.ClientID != clientID {
 		return nil, "invalid_client", "client_id in the metadata document does not match the URL"
 	}
-	if redirectURI != "" && !containsString(doc.RedirectURIs, redirectURI) {
-		return nil, "invalid_request", "redirect_uri is not listed in the client metadata"
-	}
 	client := service.ClientFromCIMD(doc)
+	if code, desc := gateCIMDRedirect(client, redirectURI); code != "" {
+		return nil, code, desc
+	}
 	now := time.Now()
 	client.UpdatedAt = now
 	if existing != nil {
@@ -157,6 +161,25 @@ func (h *Handler) resolveCIMD(ctx context.Context, clientID, redirectURI string)
 		h.audit.Write("system", "cimd", "client.cimd", "client", client.ID, nil, map[string]any{"name": client.Name})
 	}
 	return client, "", ""
+}
+
+func cimdRegistered(client *models.Client) bool {
+	defer telemetry.Step("oauth.cimdRegistered")()
+	return client != nil && client.RegistrationSource == "cimd"
+}
+
+func gateCIMDRedirect(client *models.Client, redirectURI string) (string, string) {
+	defer telemetry.Step("oauth.gateCIMDRedirect")()
+	if redirectURI == "" {
+		return "", ""
+	}
+	if client == nil || !containsString(client.RedirectURIs, redirectURI) {
+		return "invalid_request", "redirect_uri is not listed in the client metadata"
+	}
+	if err := service.ValidateCIMDRedirect(redirectURI); err != nil {
+		return "invalid_request", err.Error()
+	}
+	return "", ""
 }
 
 func (h *Handler) requireClient(ctx context.Context, w http.ResponseWriter, clientID, redirectURI string, missingStatus int) (*models.Client, bool) {

@@ -4,6 +4,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/pquerna/otp/totp"
 
 	"github.com/bravo68web/atrium/internal/config"
 	"github.com/bravo68web/atrium/internal/repository"
@@ -37,6 +40,44 @@ func newTestUserService(t *testing.T, hasher passhash.Hasher) (*UserService, *re
 	repo := repository.NewUserRepository(db)
 	cfg := config.DefaultConfig()
 	return NewUserService(repo, NewTOTPService(repo, &cfg.Security.MFA), &cfg.Security, hasher), repo
+}
+
+func TestPasswordCodeNeedsMFA(t *testing.T) {
+	required := &UserService{cfg: &config.SecurityConfig{MFA: config.MFAConfig{Required: true}}}
+	needs, err := required.PasswordCodeNeedsMFA("any")
+	if err != nil || !needs {
+		t.Fatalf("required flag %v %v", needs, err)
+	}
+	off := &UserService{cfg: &config.SecurityConfig{}}
+	needs, err = off.PasswordCodeNeedsMFA("any")
+	if err != nil || needs {
+		t.Fatalf("flag off %v %v", needs, err)
+	}
+
+	svc, _ := newTestUserService(t, passhash.Bcrypt(0))
+	user, err := svc.CreateUser("mfa-ada", "secret-pass", "mfa-ada@example.com", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	needs, err = svc.PasswordCodeNeedsMFA(user.ID)
+	if err != nil || needs {
+		t.Fatalf("before enroll %v %v", needs, err)
+	}
+	enrolled, err := svc.totpSvc.EnableMFA(user.ID, user.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := totp.GenerateCode(enrolled.Secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.totpSvc.ConfirmMFA(user.ID, code); err != nil {
+		t.Fatal(err)
+	}
+	needs, err = svc.PasswordCodeNeedsMFA(user.ID)
+	if err != nil || !needs {
+		t.Fatalf("enrolled authenticator %v %v", needs, err)
+	}
 }
 
 func TestCreateUserStoresHasherOutput(t *testing.T) {
