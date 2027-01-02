@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bravo68web/atrium/internal/config"
 	"github.com/bravo68web/atrium/internal/models"
 	"github.com/bravo68web/atrium/internal/oidc"
 	"github.com/bravo68web/atrium/internal/queue"
@@ -143,9 +144,9 @@ func (h *Handler) HandleDeviceAuthorization(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	issuer := h.cfg.Security.Issuer
-	if issuer == "" {
-		issuer = fmt.Sprintf("http://localhost:%d", h.cfg.Server.Port)
+	verificationURI := "http://localhost:8080/device"
+	if h.cfg != nil {
+		verificationURI = h.cfg.DeviceVerificationURI()
 	}
 
 	queueReq := &queue.AuthRequest{
@@ -172,8 +173,8 @@ func (h *Handler) HandleDeviceAuthorization(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{
 		"device_code":               deviceCode,
 		"user_code":                 userCode,
-		"verification_uri":          issuer + "/device",
-		"verification_uri_complete": issuer + "/device?user_code=" + userCode,
+		"verification_uri":          verificationURI,
+		"verification_uri_complete": config.VerificationURIComplete(verificationURI, userCode),
 		"expires_in":                expiresIn,
 		"interval":                  interval,
 	})
@@ -313,6 +314,13 @@ func (h *Handler) HandleDeviceToken(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) HandleDeviceVerification(w http.ResponseWriter, r *http.Request) {
 	defer telemetry.Step("oauth.Handler.HandleDeviceVerification")()
+	if r.Method == http.MethodGet {
+		if target, ok := h.legacyDeviceRedirect(r); ok {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, target, http.StatusFound)
+			return
+		}
+	}
 	if err := r.ParseForm(); err != nil && r.Method == http.MethodPost {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
@@ -365,7 +373,7 @@ func (h *Handler) HandleDeviceVerification(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if r.Form.Get("action") == "deny" {
-		if err := h.deviceRepo.UpdateStatus(dc.DeviceCode, "denied"); err != nil {
+		if err := h.finishDeviceTransition(dc.DeviceCode, session.UserID, "", dc.ClientID, time.Time{}, nil, false); err != nil {
 			if errors.Is(err, repository.ErrDeviceGrantNotPending) {
 				h.completeBrowserDeviceTransition(w, r, dc, session, userCode, client.Name, dc.ClientID, dc.Scopes, false)
 				return
@@ -373,7 +381,6 @@ func (h *Handler) HandleDeviceVerification(w http.ResponseWriter, r *http.Reques
 			h.renderDevice(w, r, userCode, "Could not deny the device.", client.Name, dc.ClientID, dc.Scopes)
 			return
 		}
-		_ = h.q.Deny(dc.DeviceCode, "User denied the request")
 		h.renderDeviceDone(w, false)
 		return
 	}
@@ -383,25 +390,13 @@ func (h *Handler) HandleDeviceVerification(w http.ResponseWriter, r *http.Reques
 	if mark {
 		stored = service.WithScopeConsent(append([]string{}, granted...))
 	}
-	if err := h.deviceRepo.SetScopes(dc.DeviceCode, stored); err != nil {
+	if err := h.finishDeviceTransition(dc.DeviceCode, session.UserID, session.ID, dc.ClientID, session.AuthTime, stored, true); err != nil {
 		if errors.Is(err, repository.ErrDeviceGrantNotPending) {
 			h.completeBrowserDeviceTransition(w, r, dc, session, userCode, client.Name, dc.ClientID, requested, true)
 			return
 		}
 		h.renderDevice(w, r, userCode, "Could not approve the device.", client.Name, dc.ClientID, requested)
 		return
-	}
-	if err := h.deviceRepo.Approve(dc.DeviceCode, session.UserID, session.ID, session.AuthTime); err != nil {
-		if errors.Is(err, repository.ErrDeviceGrantNotPending) {
-			h.completeBrowserDeviceTransition(w, r, dc, session, userCode, client.Name, dc.ClientID, requested, true)
-			return
-		}
-		h.renderDevice(w, r, userCode, "Could not approve the device.", client.Name, dc.ClientID, requested)
-		return
-	}
-	_ = h.q.Approve(dc.DeviceCode, session.UserID)
-	if h.sessions != nil {
-		_ = h.sessions.RecordClient(session.ID, dc.ClientID)
 	}
 	h.renderDeviceDone(w, true)
 }
@@ -583,9 +578,6 @@ func (h *Handler) completeBrowserDeviceTransition(w http.ResponseWriter, r *http
 	}
 	if wantApproved {
 		if current.Status == "approved" && (current.UserID == "" || current.UserID == session.UserID) {
-			if h.q != nil {
-				_ = h.q.Approve(dc.DeviceCode, session.UserID)
-			}
 			if h.sessions != nil {
 				_ = h.sessions.RecordClient(session.ID, dc.ClientID)
 			}
@@ -596,9 +588,6 @@ func (h *Handler) completeBrowserDeviceTransition(w http.ResponseWriter, r *http
 		return
 	}
 	if current.Status == "denied" {
-		if h.q != nil {
-			_ = h.q.Deny(dc.DeviceCode, "User denied the request")
-		}
 		h.renderDeviceDone(w, false)
 		return
 	}

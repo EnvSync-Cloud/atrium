@@ -60,7 +60,7 @@ Key package boundaries:
 **Web Pages:**
 - `/login` - Login form
 - `/register` - Registration form. `security.disable_registration` returns 403 for this page, `POST /register`, and `POST /api/account/register`. Management `POST /api/users` still creates users.
-- `/login/social/{id}` - Social login. Providers live in `social.providers`. `security.disable_social_registration` blocks creating an account from that callback.
+- `/login/social/{id}` - Social login. Providers live in `social.providers`. `security.disable_social_registration` blocks creating an account from that callback. `social.return_allowlist` opts those starts into a headless ticket redirect. Optional `social.hosted_auth_url` (itself on that list) is the error and MFA-cancel destination when state is missing. It is empty by default. Success still requires a valid unused state.
 - `/consent` - OIDC consent screen
 - `/organization` - Organization selector. Shown when a signed-in user belongs to more than one organization and the client is not bound to one organization and the request did not name one.
 - `/mfa/enroll` - TOTP enrollment with QR code
@@ -115,7 +115,7 @@ The `E2E` GitHub check runs `cd e2e && npm test` on every pull request. Docker m
 |------|----------|--------|
 | Authorization Code + PKCE | `/oauth/authorize` + `/oauth/token` | Working |
 | Client Credentials | `/oauth/token` | Working |
-| Device Code | `/oauth/device` + `/oauth/token` | Working. Management `POST /api/devices/approve` binds a pending grant by `user_code` + `user_id`. |
+| Device Code | `/oauth/device` + `/oauth/token` | Working. `device.verification_uri` defaults to `{issuer}/device`. Management `POST /api/devices/approve` still binds a pending grant by `user_code` + `user_id`. Hosted UI uses `POST /api/devices/lookup`, `POST /api/devices/consent/approve`, and `POST /api/devices/deny`. |
 | CIBA (Poll mode) | `/oauth/bc-authorize` + `/oauth/token` | Working |
 | PAR | `/oauth/par` | Working |
 | Token Introspection | `/oauth/introspect` | Working. Confidential clients only. A client sees its own tokens, tokens whose `resource` is that client, or any token when it is the global management client. |

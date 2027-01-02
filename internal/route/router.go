@@ -321,6 +321,9 @@ func mountManagement(mgmt chi.Router, r *Router) {
 	})
 
 	mgmt.Post("/devices/approve", r.oauthHandler.HandleDeviceApprove)
+	mgmt.Post("/devices/lookup", r.oauthHandler.HandleDeviceLookup)
+	mgmt.Post("/devices/consent/approve", r.oauthHandler.HandleDeviceConsentApprove)
+	mgmt.Post("/devices/deny", r.oauthHandler.HandleDeviceDeny)
 
 	mgmt.Route("/scopes", func(r3 chi.Router) {
 		r3.Get("/", r.managementCtrl.HandleListScopes)

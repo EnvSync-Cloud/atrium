@@ -11,6 +11,14 @@
         </div>
         <button type="submit">Continue</button>
     </form>
+    {{if .ShowHostedCancel}}
+    <form method="POST" action="/login/mfa">
+        {{template "oauth_fields" .}}
+        <div class="buttons">
+            <button type="submit" name="action" value="cancel" class="btn-deny">Cancel</button>
+        </div>
+    </form>
+    {{end}}
     </div>
 {{template "card_close" .}}
 {{template "brand_footer" .}}

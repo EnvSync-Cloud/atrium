@@ -3,6 +3,7 @@ package repository
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,6 +70,31 @@ func TestDeviceDenyDoesNotOverwriteApproved(t *testing.T) {
 	stored, err := repo.GetByDeviceCode("dev-b")
 	if err != nil || stored.Status != "approved" || stored.UserID != "user-a" {
 		t.Fatalf("stored %+v err=%v", stored, err)
+	}
+}
+
+func TestDeviceApprovePendingIsAtomic(t *testing.T) {
+	repo := newDeviceRepo(t)
+	savePendingDevice(t, repo, "dev-atom")
+	when := time.Now().UTC().Truncate(time.Second)
+	if err := repo.ApprovePending("dev-atom", "user-a", "sess-a", when, []string{"openid", "profile"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ApprovePending("dev-atom", "user-b", "sess-b", when, []string{"admin"}); !errors.Is(err, ErrDeviceGrantNotPending) {
+		t.Fatalf("second approve err=%v", err)
+	}
+	if err := repo.UpdateStatus("dev-atom", "denied"); !errors.Is(err, ErrDeviceGrantNotPending) {
+		t.Fatalf("deny err=%v", err)
+	}
+	stored, err := repo.GetByDeviceCode("dev-atom")
+	if err != nil || stored.Status != "approved" || stored.UserID != "user-a" || stored.SessionID != "sess-a" {
+		t.Fatalf("stored %+v err=%v", stored, err)
+	}
+	if strings.Join(stored.Scopes, " ") != "openid profile" {
+		t.Fatalf("scopes %v", stored.Scopes)
+	}
+	if stored.AuthTime.Unix() != when.Unix() {
+		t.Fatalf("auth time %s", stored.AuthTime)
 	}
 }
 

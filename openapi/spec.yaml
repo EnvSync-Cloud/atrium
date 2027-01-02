@@ -1433,6 +1433,9 @@ paths:
         on another device and enters the user code. The client polls `/oauth/token` with the device_code
         until the user completes authorization.
 
+        `verification_uri` is `device.verification_uri` when that absolute URL is set, and `{issuer}/device` otherwise.
+        `verification_uri_complete` keeps the configured query and appends a query-encoded `user_code`.
+
         See [RFC 8628](https://datatracker.ietf.org/doc/html/rfc8628) for details.
       operationId: deviceAuthorization
       security:
@@ -2922,6 +2925,172 @@ paths:
         "409":
           description: Grant was denied or already approved for a different user
 
+  /api/devices/lookup:
+    post:
+      tags: [Device, Management]
+      security: [{ bearerAuth: [] }]
+      summary: Look up a device grant by user code
+      description: |
+        Management-only read of an RFC 8628 device grant. The response never includes
+        `device_code`, tokens, or other secrets. `Cache-Control` is `no-store`.
+      operationId: lookupDeviceGrant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_code]
+              properties:
+                user_code:
+                  type: string
+                  example: "WDJB-MJHT"
+            example:
+              user_code: "WDJB-MJHT"
+      responses:
+        "200":
+          description: Device grant metadata
+          content:
+            application/json:
+              example:
+                user_code: "WDJB-MJHT"
+                client_id: "envsync-cli"
+                client_name: "EnvSync CLI"
+                scopes:
+                  - name: openid
+                    label: Sign you in
+                    description: ""
+                    optional: false
+                status: pending
+                expires_at: "2027-01-02T12:00:00Z"
+        "400":
+          description: Missing user_code or expired grant
+        "401":
+          description: Management token missing or invalid
+        "403":
+          description: Token is not a management client-credentials token
+        "404":
+          description: User code not found
+
+  /api/devices/consent/approve:
+    post:
+      tags: [Device, Management]
+      security: [{ bearerAuth: [] }]
+      summary: Approve a device grant with scope consent and the approving session
+      description: |
+        Management-only approval for a hosted verification page. Resolves the approving
+        browser session from `access_token`, then `refresh_token`, then `session_id`.
+        At least one is required. The session must be active, belong to `user_id`, and
+        satisfy MFA and password-pending requirements. Optional scopes are granted only
+        when `optional_scopes` lists them. `token_vault` is omitted unless opted in.
+        A grant that is no longer pending, including a repeated or concurrent call, is
+        409. The response never includes `device_code` or the supplied tokens.
+        `Cache-Control` is `no-store`. `POST /api/devices/approve` stays available for
+        callers that only bind `user_id`.
+      operationId: approveDeviceGrantConsent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_code, user_id]
+              properties:
+                user_code:
+                  type: string
+                user_id:
+                  type: string
+                access_token:
+                  type: string
+                  description: User access token from the completed login. Preferred when present and valid.
+                refresh_token:
+                  type: string
+                session_id:
+                  type: string
+                  description: Atrium browser session id.
+                optional_scopes:
+                  type: array
+                  items:
+                    type: string
+                  example: ["token_vault"]
+            example:
+              user_code: "WDJB-MJHT"
+              user_id: "b5c6d7e8-f9a0-1234-5678-9abcdef01234"
+              session_id: "6f1e2d3c-4b5a-6789-0abc-def123456789"
+              optional_scopes: ["token_vault"]
+      responses:
+        "200":
+          description: Device grant approved
+          content:
+            application/json:
+              example:
+                status: approved
+                user_code: "WDJB-MJHT"
+                client_id: "envsync-cli"
+                scopes: ["openid", "token_vault"]
+        "400":
+          description: Missing fields or expired grant
+        "401":
+          description: Management token missing or invalid
+        "403":
+          description: Disabled user, or the approving session is invalid or for a different user
+        "404":
+          description: User code or user id not found
+        "409":
+          description: Grant is no longer pending
+
+  /api/devices/deny:
+    post:
+      tags: [Device, Management]
+      security: [{ bearerAuth: [] }]
+      summary: Deny a device grant
+      description: |
+        Management-only denial for a hosted verification page. Uses the same session
+        fields as consent approval. A grant that is no longer pending is 409.
+        The response never includes `device_code`. `Cache-Control` is `no-store`.
+      operationId: denyDeviceGrant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_code, user_id]
+              properties:
+                user_code:
+                  type: string
+                user_id:
+                  type: string
+                access_token:
+                  type: string
+                refresh_token:
+                  type: string
+                session_id:
+                  type: string
+            example:
+              user_code: "WDJB-MJHT"
+              user_id: "b5c6d7e8-f9a0-1234-5678-9abcdef01234"
+              session_id: "6f1e2d3c-4b5a-6789-0abc-def123456789"
+      responses:
+        "200":
+          description: Device grant denied
+          content:
+            application/json:
+              example:
+                status: denied
+                user_code: "WDJB-MJHT"
+                client_id: "envsync-cli"
+        "400":
+          description: Missing fields or expired grant
+        "401":
+          description: Management token missing or invalid
+        "403":
+          description: Disabled user, or the approving session is invalid or for a different user
+        "404":
+          description: User code or user id not found
+        "409":
+          description: Grant is no longer pending
+
   # ──────────────────────────────────────────────
   # Device Verification (browser-facing)
   # ──────────────────────────────────────────────
@@ -2933,6 +3102,9 @@ paths:
       description: |
         HTML form where the user enters the user_code displayed on their device.
         Optionally accepts `user_code` as a query parameter to pre-fill the form.
+        When `device.verification_uri` is set, this GET redirects to that URL.
+        Only `user_code` is copied. Other incoming query parameters are dropped.
+        The built-in page is unchanged when the setting is empty.
       operationId: deviceVerificationPage
       parameters:
         - name: user_code

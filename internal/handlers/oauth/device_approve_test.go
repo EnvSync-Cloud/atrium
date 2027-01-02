@@ -31,6 +31,9 @@ type deviceApproveEnv struct {
 	userRepo *repository.UserRepository
 	cfg      *config.Config
 	clients  *repository.ClientRepository
+	tokens   *repository.TokenRepository
+	codes    *repository.AuthCodeRepository
+	sessions *service.SessionService
 }
 
 func newDeviceApproveEnv(t *testing.T) *deviceApproveEnv {
@@ -49,6 +52,8 @@ func newDeviceApproveEnv(t *testing.T) *deviceApproveEnv {
 	users := service.NewUserService(userRepo, service.NewTOTPService(userRepo, &cfg.Security.MFA), &cfg.Security, passhash.Bcrypt(0))
 	devices := repository.NewDeviceCodeRepository(db)
 	clients := repository.NewClientRepository(db)
+	tokens := repository.NewTokenRepository(db)
+	codes := repository.NewAuthCodeRepository(db)
 	sessions := service.NewSessionService(repository.NewSessionRepository(db), cfg.Security.SessionLifetime)
 	now := time.Now()
 	if err := clients.Create(&models.Client{
@@ -59,12 +64,12 @@ func newDeviceApproveEnv(t *testing.T) *deviceApproveEnv {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h := NewHandler(clients, userRepo, repository.NewTokenRepository(db), nil, devices, nil, nil, nil, nil, nil, nil, cfg, queue.NewMemoryQueue(16), nil, users, sessions, nil, nil)
+	h := NewHandler(clients, userRepo, tokens, codes, devices, nil, nil, nil, nil, nil, nil, cfg, queue.NewMemoryQueue(16), nil, users, sessions, nil, nil)
 	user, err := users.CreateUser("ada", "Correct-horse-1", "ada@example.com", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &deviceApproveEnv{h: h, db: db, users: users, user: user, devices: devices, userRepo: userRepo, cfg: cfg, clients: clients}
+	return &deviceApproveEnv{h: h, db: db, users: users, user: user, devices: devices, userRepo: userRepo, cfg: cfg, clients: clients, tokens: tokens, codes: codes, sessions: sessions}
 }
 
 type errRow struct{ err error }

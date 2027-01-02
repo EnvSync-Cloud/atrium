@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -31,6 +32,20 @@ func (c *WebController) HandleHostedSocialStart(w http.ResponseWriter, r *http.R
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	http.Redirect(w, r, authURL, http.StatusFound)
+}
+
+// finishHostedSocialFromPending finishes a hosted MCP OAuth social callback
+// after TakeLogin has already consumed the state row. A take error matches
+// what Complete returned for a missing or expired state, including an expired
+// row that still carries hosted_oauth_flow.
+func (c *WebController) finishHostedSocialFromPending(w http.ResponseWriter, r *http.Request, flowID, provider string, pending service.SocialPending, takeErr error) {
+	defer telemetry.Step("controller.WebController.finishHostedSocialFromPending")()
+	if takeErr != nil {
+		c.finishHostedSocial(w, r, flowID, provider, service.SocialResult{Params: pending.Params}, takeErr)
+		return
+	}
+	result, err := c.social.CompletePending(r.Context(), provider, strings.TrimSpace(r.URL.Query().Get("code")), pending)
+	c.finishHostedSocial(w, r, flowID, provider, result, err)
 }
 
 func (c *WebController) finishHostedSocial(w http.ResponseWriter, r *http.Request, flowID, provider string, result service.SocialResult, cause error) {
