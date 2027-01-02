@@ -66,9 +66,9 @@ func (s *SocialService) SealFlow(returnTo string, now time.Time) (string, error)
 	return sealFlowPayload(key, payload), nil
 }
 
-// OpenFlow verifies a flow cookie. Tampered, expired, and non-allowlisted
-// values return false. The returned URL is the one that was signed, which the
-// caller must still treat as an error destination only.
+// OpenFlow verifies a flow cookie. Tampered, non-canonical, expired, and
+// non-allowlisted values return false. The returned URL is the one that was
+// signed, which the caller must still treat as an error destination only.
 func (s *SocialService) OpenFlow(value string, now time.Time) (string, bool) {
 	defer telemetry.Step("service.SocialService.OpenFlow")()
 	key, err := s.flowKey()
@@ -119,12 +119,12 @@ func openFlowPayload(key []byte, value string) (string, bool) {
 	if !ok || encoded == "" || sigText == "" || strings.Contains(sigText, ".") {
 		return "", false
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil {
+	payload, ok := decodeFlowPart(encoded)
+	if !ok {
 		return "", false
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(sigText)
-	if err != nil {
+	sig, ok := decodeFlowPart(sigText)
+	if !ok || len(sig) != sha256.Size {
 		return "", false
 	}
 	mac := hmac.New(sha256.New, key)
@@ -133,4 +133,20 @@ func openFlowPayload(key []byte, value string) (string, bool) {
 		return "", false
 	}
 	return string(payload), true
+}
+
+// flowEncoding rejects a final quantum whose unused bits are not zero.
+// A 32-byte HMAC uses 43 raw-base64url characters, and the last of those
+// carries only four significant bits.
+var flowEncoding = base64.RawURLEncoding.Strict()
+
+// decodeFlowPart accepts only the canonical encoding of its decoded bytes.
+// Strict mode rejects non-zero unused bits. Re-encoding also rejects
+// characters that strict mode still skips, such as CR and LF.
+func decodeFlowPart(encoded string) ([]byte, bool) {
+	decoded, err := flowEncoding.DecodeString(encoded)
+	if err != nil || base64.RawURLEncoding.EncodeToString(decoded) != encoded {
+		return nil, false
+	}
+	return decoded, true
 }

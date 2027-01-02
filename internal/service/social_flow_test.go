@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bytes"
+	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
@@ -52,14 +54,14 @@ func TestSocialFlowCookieRoundTrip(t *testing.T) {
 	if _, ok := svc.OpenFlow(expired, now); ok {
 		t.Fatal("expired cookie was accepted")
 	}
-	tampered := []byte(sealed)
-	if tampered[len(tampered)-1] == 'a' {
-		tampered[len(tampered)-1] = 'b'
-	} else {
-		tampered[len(tampered)-1] = 'a'
-	}
-	if _, ok := svc.OpenFlow(string(tampered), now); ok {
+	if _, ok := svc.OpenFlow(tamperFlowSignature(t, sealed), now); ok {
 		t.Fatal("tampered cookie was accepted")
+	}
+	if _, ok := svc.OpenFlow(nonCanonicalFlowSignature(t, sealed), now); ok {
+		t.Fatal("non-canonical cookie was accepted")
+	}
+	if _, ok := svc.OpenFlow(newlineFlowSignature(t, sealed), now); ok {
+		t.Fatal("non-canonical cookie with a newline was accepted")
 	}
 	if _, ok := svc.OpenFlow("not-a-cookie", now); ok {
 		t.Fatal("garbage cookie was accepted")
@@ -91,4 +93,110 @@ func TestSocialFlowCookieRoundTrip(t *testing.T) {
 	if strings.TrimSpace(config.DefaultConfig().Social.HostedAuthURL) != "" {
 		t.Fatal("default hosted_auth_url is set")
 	}
+}
+
+func TestSocialFlowCookieTamperAcrossTimestamps(t *testing.T) {
+	const landing = "https://envsync.cloud/auth"
+	cfg := config.DefaultConfig()
+	cfg.Security.DataKey = config.TestDataKey
+	cfg.Social.ReturnAllowlist = []string{landing}
+	cfg.Social.HostedAuthURL = landing
+	svc := NewSocialService(cfg, nil, nil, nil, nil, nil)
+
+	for i := 0; i < 512; i++ {
+		now := time.Unix(1_700_000_000+int64(i), 0)
+		sealed, err := svc.SealFlow(landing, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := svc.OpenFlow(sealed, now); !ok {
+			t.Fatalf("valid cookie at %s was rejected", now)
+		}
+		if _, ok := svc.OpenFlow(tamperFlowSignature(t, sealed), now); ok {
+			t.Fatalf("tampered cookie at %s was accepted", now)
+		}
+		if _, ok := svc.OpenFlow(nonCanonicalFlowSignature(t, sealed), now); ok {
+			t.Fatalf("non-canonical cookie at %s was accepted", now)
+		}
+	}
+}
+
+// tamperFlowSignature flips one decoded HMAC byte and re-encodes it.
+// Editing the final base64 character can leave the decoded signature
+// unchanged, because that character has two unused bits.
+func tamperFlowSignature(t *testing.T, sealed string) string {
+	t.Helper()
+	encoded, sigText, ok := strings.Cut(sealed, ".")
+	if !ok || encoded == "" || sigText == "" {
+		t.Fatalf("cookie %q is not payload.signature", sealed)
+	}
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(sigText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flipped := append([]byte(nil), sig...)
+	flipped[len(flipped)-1] ^= 0x01
+	if bytes.Equal(flipped, sig) {
+		t.Fatal("flipping a signature byte left the decoded signature unchanged")
+	}
+	tamperedSig := base64.RawURLEncoding.EncodeToString(flipped)
+	decoded, err := base64.RawURLEncoding.DecodeString(tamperedSig)
+	if err != nil || bytes.Equal(decoded, sig) {
+		t.Fatal("tampered signature decoded to the original bytes")
+	}
+	return encoded + "." + tamperedSig
+}
+
+// nonCanonicalFlowSignature keeps the decoded HMAC and changes only the
+// unused bits of the final base64 character.
+func nonCanonicalFlowSignature(t *testing.T, sealed string) string {
+	t.Helper()
+	encoded, sigText, ok := strings.Cut(sealed, ".")
+	if !ok || sigText == "" {
+		t.Fatalf("cookie %q has no signature", sealed)
+	}
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(sigText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	last := sigText[len(sigText)-1]
+	for i := 0; i < len(alphabet); i++ {
+		if alphabet[i] == last {
+			continue
+		}
+		candidate := sigText[:len(sigText)-1] + alphabet[i:i+1]
+		decoded, err := base64.RawURLEncoding.DecodeString(candidate)
+		if err != nil || !bytes.Equal(decoded, sig) {
+			continue
+		}
+		if base64.RawURLEncoding.EncodeToString(sig) == candidate {
+			t.Fatal("non-canonical candidate matched the canonical encoding")
+		}
+		return encoded + "." + candidate
+	}
+	t.Fatal("signature had no non-canonical encoding with the same decoded bytes")
+	return ""
+}
+
+// newlineFlowSignature inserts a newline that strict base64 still ignores.
+func newlineFlowSignature(t *testing.T, sealed string) string {
+	t.Helper()
+	encoded, sigText, ok := strings.Cut(sealed, ".")
+	if !ok || sigText == "" {
+		t.Fatalf("cookie %q has no signature", sealed)
+	}
+	want, err := base64.RawURLEncoding.DecodeString(sigText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := "\n" + sigText
+	got, err := base64.RawURLEncoding.Strict().DecodeString(broken)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("newline-bearing signature did not decode to the original bytes")
+	}
+	if base64.RawURLEncoding.EncodeToString(got) == broken {
+		t.Fatal("newline-bearing signature was canonical")
+	}
+	return encoded + "." + broken
 }
